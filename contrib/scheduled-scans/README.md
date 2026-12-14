@@ -10,8 +10,8 @@ fileset. They are operator tooling, not part of the release tarball.
   repoints `INDEX_ROOT/<fileset>-latest` at the new index by a rename, so readers can keep a fixed
   `-i` path and never see a half-written index.
 - `make-scrontab.sh CONF` prints the scrontab for every fileset in `CONF`. Slurm reads only the
-  scrontab, so the partition, core count, time limit and schedule live in the config and reach Slurm
-  through this script; regenerate and reinstall after changing them.
+  scrontab, so the partition, account, core count, time limit and schedule live in the config and
+  reach Slurm through this script; regenerate and reinstall after changing them.
 
 Copy `example.conf` per cluster and keep the copies out of version control: they name a site's
 storage layout and a root cron job.
@@ -23,7 +23,8 @@ storage layout and a root cron job.
 cp xdu-scan.sh mycluster.conf "$SCRIPT_DIR"/
 mkdir -p "$INDEX_ROOT"/logs
 # One trial run as root before scheduling:
-sbatch -p "$PARTITION" -N 1 -n 1 -c "$CORES" -o "$INDEX_ROOT"/logs/%x-%j.out \
+sbatch -p "$PARTITION" ${ACCOUNT:+-A "$ACCOUNT"} -N 1 -n 1 -c "$CORES" \
+    -o "$INDEX_ROOT"/logs/%x-%j.out \
     "$SCRIPT_DIR"/xdu-scan.sh "$SCRIPT_DIR"/mycluster.conf home
 scrontab -l                      # as root; installing a file replaces root's whole scrontab
 scrontab mycluster.scrontab

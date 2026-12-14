@@ -263,6 +263,17 @@ add the file row at exactly that path, or fall back to the file rows when one ex
 *Horizon: near-term · Depends on: the directory summary · Refs: spec/directory-summary review cycle 3*
 **Seed:** [`issues/summary-lossy-path-collision.md`](issues/summary-lossy-path-collision.md)
 
+## A portable local Linux build from a fresh clone
+
+Since the static `libstdc++` link left `.cargo/config.toml`, a local build embeds DuckDB with a
+dynamic `libstdc++` from whatever compiler built it, so binaries built on RHEL 9, or with a newer
+GCC module on RHEL 8, do not run elsewhere. The wrapper that linked it statically was never
+committed. The intent is a committed portable-build path that leaves CI and the release build
+untouched.
+
+*Horizon: near-term · Depends on: — · Refs: edb23b4, the v0.7.0-beta.1 YCRC install*
+**Seed:** [`issues/local-build-static-libstdcxx.md`](issues/local-build-static-libstdcxx.md)
+
 ## A glob's `*` matches no path holding a newline
 
 `glob_to_regex` turns `*` into RE2's `.*`, which stops at a newline, so `-p '*'` misses the 115
