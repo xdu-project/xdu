@@ -8,7 +8,12 @@
 # fileset's pattern, into $INDEX_ROOT/<fileset>-<snapshot>; a live one is indexed
 # in place, into $INDEX_ROOT/<fileset>-<timestamp>. A snapshot whose index already
 # carries a completion marker is not crawled again. On success <fileset>-latest
-# is repointed at the new index, so readers can use a fixed path.
+# is repointed at the new index, so readers can use a fixed path, and the
+# fileset's indexes are pruned to the newest $KEEP complete ones (default 5;
+# 0 keeps every one). Pruning also removes the fileset's incomplete indexes,
+# left by runs that failed or were cancelled: scrontab never starts an entry
+# while its previous run is going, so none of them is still being written.
+# Running a fileset by hand while its scrontab entry runs is not supported.
 set -euo pipefail
 
 usage='usage: xdu-scan.sh CONF FILESET'
@@ -21,6 +26,8 @@ source "$conf"
 : "${INDEX_ROOT:?INDEX_ROOT is not set in $conf}"
 JOBS=${SLURM_CPUS_PER_TASK:-${CORES:?CORES is not set in $conf}}
 MIRROR=${MIRROR:-acl}
+KEEP=${KEEP:-5}
+[[ $KEEP =~ ^[0-9]+$ ]] || { echo "xdu-scan: KEEP must be a whole number, not '$KEEP'" >&2; exit 2; }
 
 # Resolved once, so repointing a current link mid-run cannot swap the binary.
 if [[ -x $XDU_BIN/xdu ]]; then
@@ -78,9 +85,42 @@ live)
 esac
 
 echo "xdu-scan: $src -> $outdir with $JOBS jobs ($XDU)"
-"$XDU" "$src" -o "$outdir" -j "$JOBS" --mirror-permissions="$MIRROR" --allow-errors
+"$XDU" "$src" -o "$outdir" -j "$JOBS" --mirror-permissions="$MIRROR" --allow-errors --apparent-size
 
 # ln -sfn onto an existing link is not atomic; a rename over it is.
 ln -sfn "$(basename "$outdir")" "$INDEX_ROOT/.$fileset-latest.tmp"
 mv -T "$INDEX_ROOT/.$fileset-latest.tmp" "$INDEX_ROOT/$fileset-latest"
 echo "xdu-scan: done; $INDEX_ROOT/$fileset-latest -> $(basename "$outdir")"
+
+# Prune. A candidate is a real directory named <fileset>-<suffix>, where the suffix
+# is one this fileset writes: a snapshot name matching its pattern, or a
+# timestamp. That keeps one fileset's prune off another whose name starts with
+# this one's, and off anything else in INDEX_ROOT. Complete indexes are ranked
+# by when their marker was written; the one -latest names is never removed.
+(( KEEP > 0 )) || exit 0
+latest=$(readlink "$INDEX_ROOT/$fileset-latest")
+complete=() incomplete=()
+for dir in "$INDEX_ROOT/$fileset"-*; do
+    [[ -d $dir && ! -L $dir ]] || continue
+    suffix=${dir#"$INDEX_ROOT/$fileset"-}
+    if [[ $kind == snap ]]; then
+        # shellcheck disable=SC2053
+        [[ $suffix == $pattern ]] || continue
+    else
+        [[ $suffix =~ ^[0-9]{8}T[0-9]{6}$ ]] || continue
+    fi
+    if [[ -e $dir/.xdu-complete ]]; then
+        complete+=("$(stat -c %Y "$dir/.xdu-complete") $dir")
+    else
+        incomplete+=("$dir")
+    fi
+done
+old=()
+if (( ${#complete[@]} > KEEP )); then
+    mapfile -t old < <(printf '%s\n' "${complete[@]}" | sort -rn | tail -n +$((KEEP + 1)) | cut -d' ' -f2-)
+fi
+for dir in "${old[@]}" "${incomplete[@]}"; do
+    [[ $(basename "$dir") == "$latest" ]] && continue
+    echo "xdu-scan: removing $dir"
+    rm -rf -- "$dir"
+done

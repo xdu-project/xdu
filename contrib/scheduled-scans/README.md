@@ -39,11 +39,19 @@ prefixes, and across prefixes the names do not sort by date.
 Snapshots are listed with a shell glob rather than `find`. VAST reports each snapshot with the
 inode of `.snapshot` itself, and `find` treats that as a filesystem loop and exits non-zero.
 
-Every run passes `--mirror-permissions` and `--allow-errors`. Without the second, one unreadable
-file on a live tree fails the whole night's run; with it, the marker records the error count, and
-`xdu-inspect` reports it.
+Every run passes `--mirror-permissions`, `--allow-errors` and `--apparent-size`. Without
+`--allow-errors`, one unreadable file on a live tree fails the whole night's run; with it, the
+marker records the error count, and `xdu-inspect` reports it. Sizes are apparent because inside a
+GPFS snapshot a file's block count is not its usage: a 14 MB file reports 512 bytes, so the default
+disk-usage sizes of a snapshot index are meaningless.
 
-Old indexes are never removed. A live fileset gains a full index every run.
+After a successful run, the fileset keeps its newest `KEEP` complete indexes (default 5; 0 keeps
+every one), ranked by when each marker was written, and loses the rest along with any index with no
+marker, left by a run that failed or was cancelled. The index `-latest` names is never removed, and
+a failed run removes nothing. Only directories named as this fileset writes them are candidates, so
+one fileset's prune cannot reach another whose name begins with its own. scrontab never starts an
+entry while its previous run is going, so no incomplete index is still being written; running a
+fileset by hand while its entry runs is not supported.
 
 ## Running as root
 
