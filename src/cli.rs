@@ -120,15 +120,55 @@ pub struct XduArgs {
     )]
     pub mirror_permissions: Option<MirrorMode>,
 
-    /// With --mirror-permissions, the group given read and search access to every index
-    /// directory, so its members read the whole index. Default: support, skipped with a note
-    /// when no such group exists; none disables it. Recorded in the index.
-    #[arg(long, value_name = "GROUP")]
-    pub admin_group: Option<String>,
+    /// With --mirror-permissions, the groups given read and search access to every index
+    /// directory, so their members read the whole index: a comma-separated list of names or
+    /// gids, or none. Default: the index's recorded groups, else none. Recorded in the index.
+    #[arg(long, value_name = "GROUP,...", value_parser = parse_admin_groups)]
+    pub admin_group: Option<AdminGroups>,
 }
 
-/// The admin group `--mirror-permissions` grants when `--admin-group` is not given.
-pub const DEFAULT_ADMIN_GROUP: &str = "support";
+/// The groups `--admin-group` names, in order, without repeats; empty for `none`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdminGroups(pub Vec<String>);
+
+impl AdminGroups {
+    /// The groups as `--admin-group` takes them: a comma-separated list, or none.
+    pub fn to_arg(&self) -> String {
+        if self.0.is_empty() {
+            "none".into()
+        } else {
+            self.0.join(",")
+        }
+    }
+
+    /// The same groups in any order, which is what decides whether two runs grant the same.
+    pub fn same_set(&self, other: &AdminGroups) -> bool {
+        let mut a = self.0.clone();
+        let mut b = other.0.clone();
+        a.sort();
+        b.sort();
+        a == b
+    }
+}
+
+pub fn parse_admin_groups(s: &str) -> Result<AdminGroups, String> {
+    if s.trim() == "none" {
+        return Ok(AdminGroups::default());
+    }
+    let mut groups: Vec<String> = Vec::new();
+    for g in s.split(',').map(str::trim) {
+        if g.is_empty() || g == "none" {
+            return Err(format!(
+                "'{s}' is not a list of groups: name each group once, separated by commas, \
+                 or give none alone"
+            ));
+        }
+        if !groups.iter().any(|seen| seen == g) {
+            groups.push(g.to_string());
+        }
+    }
+    Ok(AdminGroups(groups))
+}
 
 /// How `--mirror-permissions` carries a source directory's access into the index.
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1014,4 +1054,28 @@ pub enum InspectFormat {
     Table,
     /// One JSON object with raw values
     Json,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_admin_groups() {
+        let groups = |v: &[&str]| AdminGroups(v.iter().map(|g| g.to_string()).collect());
+        assert_eq!(parse_admin_groups("none"), Ok(groups(&[])));
+        assert_eq!(parse_admin_groups("support"), Ok(groups(&["support"])));
+        assert_eq!(
+            parse_admin_groups("support, admins,support"),
+            Ok(groups(&["support", "admins"])),
+            "trimmed, first occurrence kept"
+        );
+        for bad in ["", "a,,b", "a,", "none,a", "a,none"] {
+            assert!(parse_admin_groups(bad).is_err(), "{bad:?}");
+        }
+        assert!(groups(&["a", "b"]).same_set(&groups(&["b", "a"])));
+        assert!(!groups(&["a"]).same_set(&groups(&["a", "b"])));
+        assert_eq!(groups(&[]).to_arg(), "none");
+        assert_eq!(groups(&["a", "b"]).to_arg(), "a,b");
+    }
 }

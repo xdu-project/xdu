@@ -490,14 +490,14 @@ impl Inspection {
                 "Permissions",
                 match man.mirror {
                     None => "not mirrored".into(),
-                    Some(mode) => match man.admin_group.as_deref() {
-                        None | Some("none") => {
-                            format!("mirrored from the source ({})", mode.as_str())
-                        }
-                        Some(g) => format!(
-                            "mirrored from the source ({}), admin group {g}",
-                            mode.as_str()
+                    Some(mode) => match man.admin_groups {
+                        Some(ref g) if !g.0.is_empty() => format!(
+                            "mirrored from the source ({}), admin group{} {}",
+                            mode.as_str(),
+                            if g.0.len() == 1 { "" } else { "s" },
+                            g.0.join(", ")
                         ),
+                        _ => format!("mirrored from the source ({})", mode.as_str()),
                     },
                 },
             ));
@@ -620,7 +620,10 @@ impl Inspection {
                 "snapshot_dirs": m.snapshot_dirs.as_ref().map(|d| d.names().to_vec()),
                 "mirror_permissions": m.mirror.is_some(),
                 "mirror_mode": m.mirror.map(|mode| mode.as_str()),
-                "admin_group": m.admin_group,
+                // `admin_group` is the key this output carried before the list, kept for the
+                // scripts that read it: the first group, or none, as `_xdu.json` keeps it.
+                "admin_group": m.admin_groups.as_ref().map(|g| g.0.first().map_or("none", String::as_str)),
+                "admin_groups": m.admin_groups.as_ref().map(|g| g.0.clone()),
             })
         });
         let (oldest, newest) = match self.written_range() {

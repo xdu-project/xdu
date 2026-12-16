@@ -6,7 +6,7 @@ xdu - build a distributed file metadata index in Parquet format
 
 # SYNOPSIS
 
-*xdu* _DIR_ *-o* _OUTDIR_ \[*-j* _N_] \[*-B* _N_] \[*--apparent-size*] \[*-k* _SIZE_] \[*-p* _NAMES_ \[*-r*]] \[*--split-depth* _N_] \[*--split* _PATHS_] \[*--split-file* _FILE_] \[*--allow-errors*] \[*--include-snapshots* | *--snapshot-dir* _NAME_] \[*--mirror-permissions*\[=_HOW_]] \[*--admin-group* _GROUP_]
+*xdu* _DIR_ *-o* _OUTDIR_ \[*-j* _N_] \[*-B* _N_] \[*--apparent-size*] \[*-k* _SIZE_] \[*-p* _NAMES_ \[*-r*]] \[*--split-depth* _N_] \[*--split* _PATHS_] \[*--split-file* _FILE_] \[*--allow-errors*] \[*--include-snapshots* | *--snapshot-dir* _NAME_] \[*--mirror-permissions*\[=_HOW_]] \[*--admin-group* _GROUP_,...]
 
 # DESCRIPTION
 
@@ -100,12 +100,13 @@ _DIR_
 	INDEX_. Local _OUTDIR_ only. The setting is saved with the index, and every
 	later run applies it.
 
-*--admin-group* _GROUP_
-	With *--mirror-permissions*, the group given read and search access to
-	every directory of the index, so its members can read all of it. The
-	default is support, skipped with a warning where no such group exists;
-	*none* grants no group. A group named here, or saved with the index, must
-	exist. The setting is saved with the index.
+*--admin-group* _GROUP_,...
+	With *--mirror-permissions*, the groups given read and search access to
+	every directory of the index, so their members can read all of it: a
+	comma-separated list of names or numeric ids, or *none*. Without it a run
+	keeps the groups saved with the index, and a new index grants no group.
+	Every group named here, or saved with the index, must exist. The setting
+	is saved with the index.
 
 *-h*, *--help*
 	Print help information.
@@ -157,15 +158,15 @@ index.
 With *acl*, the default, each directory keeps the owner and group of the user
 running *xdu*, and the source's owner and group get POSIX ACL entries, which
 only the directory's owner can change; *ls* then shows the ACL mask as the
-group bits. The admin group gets an entry on every directory, so its members
+group bits. Each admin group gets an entry on every directory, so its members
 read the whole index. A filesystem without POSIX ACLs fails the run before any
 partition is written.
 
 With *chown*, each directory takes the group of its source directory instead.
 A directory has one group, so the source's owner is not granted anything, and
-the admin group reads a partition only where it is the source's group or the
-source is open to others; *xdu* counts the directories that fall short and
-warns.
+an admin group reads a partition only where it is the source's group or the
+source is open to others; *\_\_root\_\_* takes the first admin group *xdu*
+may give. *xdu* counts the directories that fall short and warns.
 
 Run as root, *xdu* owns every directory and file it writes as root and group
 root, whatever group the parent of _OUTDIR_ passes on, so no user or group is
@@ -178,14 +179,15 @@ group with no group access.
 
 _OUTDIR_ is mode 0755, so every user can list the partitions, and
 *\_\_root\_\_*, which holds the files lying directly in _DIR_, is open to the
-owner and the admin group alone. Each chunk, the completion marker and
+owner and the admin groups alone. Each chunk, the completion marker and
 \_xdu.json are mode 0644: the readers refuse an index whose marker they cannot
 read, and a chunk's directory decides who reads it.
 
 A new directory is created mode 0700 and given its access before any chunk is
 written into it, and an existing one is set again on every run, so a change to
 a source directory reaches the index at the next run. A *-p* run naming another
-_HOW_ or admin group than the index's is refused; a full run may change them.
+_HOW_ or other admin groups than the index's is refused, in any order the same
+groups are the same setting; a full run may change them.
 
 A reader leaves out the partitions it cannot open and says so on standard
 error. A partition lists every file below its directory, including files in a

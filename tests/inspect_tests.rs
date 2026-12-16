@@ -82,6 +82,37 @@ fn a_complete_index_reports_its_root_counts_and_settings() {
     assert_eq!(v["notes"].as_array().unwrap().len(), 0);
 }
 
+/// The manifest's admin groups reach the JSON both as the list and as the single
+/// `admin_group` key the output carried before the list. The chown mode needs no ACL support,
+/// so this runs on any filesystem.
+#[test]
+fn admin_groups_are_reported_as_a_list_and_as_the_first_group() {
+    let (tmp, source, _) = indexed();
+    // SAFETY: getegid cannot fail.
+    let gid = unsafe { libc::getegid() }.to_string();
+    let index = tmp.path().join("mirrored");
+    let list = format!("{gid},0");
+    let (_, err, ok) = run_xdu(&[
+        "--mirror-permissions=chown",
+        "--admin-group",
+        &list,
+        "-o",
+        index.to_str().unwrap(),
+        source.to_str().unwrap(),
+    ]);
+    assert!(ok, "xdu failed: {err}");
+    let (v, _) = json(&index, &[]);
+    assert_eq!(v["manifest"]["admin_group"], gid.as_str());
+    assert_eq!(v["manifest"]["admin_groups"], serde_json::json!([gid, "0"]));
+    let (table, _, _) = inspect(&index, &[]);
+    assert!(table.contains(&format!("admin groups {gid}, 0")), "{table}");
+
+    let (_tmp2, _, plain) = indexed();
+    let (v, _) = json(&plain, &[]);
+    assert_eq!(v["manifest"]["admin_group"], Value::Null);
+    assert_eq!(v["manifest"]["admin_groups"], Value::Null);
+}
+
 #[test]
 fn the_table_format_labels_each_line() {
     let (_tmp, source, index) = indexed();

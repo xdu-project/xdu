@@ -59,7 +59,8 @@ compares two indexes one partition at a time.
   records tolerated errors.
 - `_xdu.json` — the manifest: crawl root, split spec, size mode, the skipped snapshot names and
   whether and how partition directories carry their sources' access (`mirror_permissions`,
-  `mirror_mode`, `admin_group`).
+  `mirror_mode`, and the admin groups as `admin_groups`, with the first also in `admin_group` for
+  an older xdu).
   A later run reuses the split spec, and a `-p` run refuses a different one, so partitions never
   overlap.
 

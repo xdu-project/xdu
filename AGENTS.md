@@ -496,22 +496,22 @@ pinned `httpfs`, with the glob a bound parameter (`lib::parquet_source`); `xdu-r
   `list_partitions`, since a partition it cannot see is one it cannot prune.
 - **Mirrored access:** under `--mirror-permissions[=acl|chown]` (local output only; recorded in
   `_xdu.json` as `mirror_permissions: true`, kept a boolean so an older xdu still reads the index as
-  mirrored, plus `mirror_mode` and `admin_group`, all applied by every later run) `LocalSink` gives
+  mirrored, plus `mirror_mode` and the admin groups, all applied by every later run) `LocalSink` gives
   each index directory, before its first chunk, the access `crawl::plan_dir_access` computes from
   the source directory and the run's `crawl::Access`. Read and search only: never group or other
   write, setuid, setgid or sticky, since write access would let a group plant rows naming any path
   in an index `xdu-rm` reads, so widening `plan_dir_access` or `mirrored_mode` is a security
   change. `acl` keeps the crawler's owner and group and grants the source's owner and group, and
-  the `--admin-group` (default `support`, skipped with a warning where it does not exist), by
-  named POSIX ACL entries (`crawl::access_acl`, set after the chmod, since a chmod rewrites an
+  each `--admin-group` (a list; none by default; recorded as `admin_groups`, with the first, or
+  `none`, also in `admin_group` for an older xdu), by named POSIX ACL entries (`crawl::access_acl`, set after the chmod, since a chmod rewrites an
   ACL's mask); the index root's ACL is set in `preflight`, so a filesystem without ACLs fails
   before the marker is cleared. `chown` gives the directory the source's group instead and counts
   the owner and admin-group shortfalls (`IndexSink::access_notes`). Root writes everything 0:0
   (only `chown`'s partition groups differ), so no source group is charged quota, and ignores its
   umask; any other crawler keeps its owner and group, ANDs every mode with its umask, and under
   `chown` gives only its own groups, keeping a directory's group bits 0 otherwise. The index root
-  is 0755, `__root__` 0700 plus the admin group, and chunks, the marker and `_xdu.json` 0644. A
-  `--partition` run naming another mode or admin group is refused.
+  is 0755, `__root__` 0700 plus the admin groups, and chunks, the marker and `_xdu.json` 0644. A
+  `--partition` run naming another mode or another set of admin groups is refused.
 - **Run-level completion marker:** `<outdir>/.xdu-complete` (`COMPLETION_MARKER`, `lib.rs`) — a
   dotfile and not a `.parquet`, so the readers' glob never mistakes it for a chunk. Per-chunk
   `.partial`→rename is atomic for one *file* but cannot express whether the **run** finished: when one
@@ -609,7 +609,7 @@ pinned `httpfs`, with the glob a bound parameter (`lib::parquet_source`); `xdu-r
 - `xdu DIR -o/--outdir DIR|s3://BUCKET/PREFIX [-j/--jobs N (env XDU_JOBS, dflt 4)] [-B/--buffsize N (100000)]
   [--apparent-size] [-k/--block-size SIZE] [-p/--partition NAMES [-r/--recursive]]
   [--split-depth N] [--split PATHS] [--split-file FILE] [--allow-errors]
-  [--mirror-permissions[=acl|chown]] [--admin-group GROUP]`
+  [--mirror-permissions[=acl|chown]] [--admin-group GROUP,...]`
   — `--allow-errors` is **opt-in**: by default any walk/stat error fails the run non-zero and no
   completion marker is written; with it, unreadable entries are counted, reported on stderr, the run
   exits 0, and the marker records the tolerated `errors=N`.

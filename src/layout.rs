@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::cli::MirrorMode;
+use crate::cli::{AdminGroups, MirrorMode};
 use crate::{IndexLocator, ROOT_PARTITION};
 
 /// Index metadata written by `xdu` at the index root.
@@ -187,10 +187,27 @@ pub struct Manifest {
     /// (`--mirror-permissions`), or `None` when they do not. Once set, every later run applies
     /// it, or a `--partition` run would add a partition any user could read.
     pub mirror: Option<MirrorMode>,
-    /// The group `--admin-group` named, `none` included, or `None` when the manifest records
+    /// The groups `--admin-group` named, empty for `none`, or `None` when the manifest records
     /// none: an index mirrored before the setting existed, or one whose default group did not
     /// resolve.
-    pub admin_group: Option<String>,
+    pub admin_groups: Option<AdminGroups>,
+}
+
+/// The admin groups a manifest records. `admin_groups` lists them all; a manifest written
+/// before the list existed has only `admin_group`, one name or `none`.
+fn admin_groups_field(v: &serde_json::Value) -> Option<AdminGroups> {
+    if let Some(list) = v["admin_groups"].as_array() {
+        return Some(AdminGroups(
+            list.iter()
+                .filter_map(|g| g.as_str().map(String::from))
+                .collect(),
+        ));
+    }
+    match v["admin_group"].as_str() {
+        Some("none") => Some(AdminGroups::default()),
+        Some(g) => Some(AdminGroups(vec![g.to_string()])),
+        None => None,
+    }
 }
 
 /// The mirror mode a manifest records. `mirror_permissions: true` without `mirror_mode` is
@@ -250,7 +267,7 @@ impl Manifest {
             size_mode: v["size_mode"].as_str().unwrap_or("").to_string(),
             snapshot_dirs: snapshot_dirs_field(&v),
             mirror: mirror_field(&v),
-            admin_group: v["admin_group"].as_str().map(String::from),
+            admin_groups: admin_groups_field(&v),
         }))
     }
 
@@ -272,8 +289,11 @@ impl Manifest {
             v["mirror_permissions"] = serde_json::json!(true);
             v["mirror_mode"] = serde_json::json!(mode.as_str());
         }
-        if let Some(ref group) = self.admin_group {
-            v["admin_group"] = serde_json::json!(group);
+        // `admin_group` keeps one name for an xdu that predates the list, so its `--partition`
+        // run still grants the first group, or none, instead of falling back to its default.
+        if let Some(ref groups) = self.admin_groups {
+            v["admin_group"] = serde_json::json!(groups.0.first().map_or("none", String::as_str));
+            v["admin_groups"] = serde_json::json!(groups.0);
         }
         let path = index.join(MANIFEST_FILE);
         let tmp = index.join(format!("{}.partial", MANIFEST_FILE));
@@ -960,13 +980,18 @@ mod tests {
             size_mode: "disk-usage".into(),
             snapshot_dirs: Some(SnapshotDirs::new(false, &[".zfs".to_string()])),
             mirror: Some(MirrorMode::Chown),
-            admin_group: Some("support".into()),
+            admin_groups: Some(AdminGroups(vec!["support".into(), "admins".into()])),
         };
         m.save(tmp.path()).unwrap();
         let back = Manifest::load(tmp.path()).unwrap().unwrap();
         assert_eq!(back.root, "/data");
         assert_eq!(back.mirror, Some(MirrorMode::Chown));
-        assert_eq!(back.admin_group.as_deref(), Some("support"));
+        assert_eq!(
+            back.admin_groups,
+            Some(AdminGroups(vec!["support".into(), "admins".into()]))
+        );
+        let text = fs::read_to_string(tmp.path().join(MANIFEST_FILE)).unwrap();
+        assert!(text.contains(r#""admin_group": "support""#), "{text}");
         assert_eq!(
             back.snapshot_dirs.unwrap().names(),
             [".snapshot", ".snapshots", ".zfs"]
@@ -996,7 +1021,7 @@ mod tests {
             fs::write(tmp.path().join(MANIFEST_FILE), text).unwrap();
             let m = Manifest::load(tmp.path()).unwrap().unwrap();
             assert_eq!(m.mirror, want, "{text}");
-            assert_eq!(m.admin_group, None);
+            assert_eq!(m.admin_groups, None);
         }
         let mut m = Manifest::load(tmp.path()).unwrap().unwrap();
         m.mirror = Some(MirrorMode::Acl);
@@ -1004,6 +1029,39 @@ mod tests {
         let text = fs::read_to_string(tmp.path().join(MANIFEST_FILE)).unwrap();
         assert!(text.contains(r#""mirror_permissions": true"#), "{text}");
         assert!(text.contains(r#""mirror_mode": "acl""#), "{text}");
+    }
+
+    /// A manifest from before the list records one `admin_group`, or `none`; it reads as a
+    /// list of that one group, or of none. With no group recorded, writing records none.
+    #[test]
+    fn test_manifest_admin_group_before_the_list_existed() {
+        let tmp = TempDir::new().unwrap();
+        for (text, want) in [
+            (
+                r#"{"version":1,"root":"/d","admin_group":"support"}"#,
+                Some(vec!["support"]),
+            ),
+            (
+                r#"{"version":1,"root":"/d","admin_group":"none"}"#,
+                Some(vec![]),
+            ),
+            (
+                r#"{"version":1,"root":"/d","admin_group":"a","admin_groups":["a","b"]}"#,
+                Some(vec!["a", "b"]),
+            ),
+            (r#"{"version":1,"root":"/d"}"#, None),
+        ] {
+            fs::write(tmp.path().join(MANIFEST_FILE), text).unwrap();
+            let m = Manifest::load(tmp.path()).unwrap().unwrap();
+            let want = want.map(|g| AdminGroups(g.into_iter().map(String::from).collect()));
+            assert_eq!(m.admin_groups, want, "{text}");
+        }
+        let mut m = Manifest::load(tmp.path()).unwrap().unwrap();
+        m.admin_groups = Some(AdminGroups::default());
+        m.save(tmp.path()).unwrap();
+        let text = fs::read_to_string(tmp.path().join(MANIFEST_FILE)).unwrap();
+        assert!(text.contains(r#""admin_group": "none""#), "{text}");
+        assert!(text.contains(r#""admin_groups": []"#), "{text}");
     }
 
     #[test]
@@ -1045,7 +1103,7 @@ mod tests {
             size_mode: "apparent-size".into(),
             snapshot_dirs: None,
             mirror: None,
-            admin_group: None,
+            admin_groups: None,
         };
         let snap = |p: &str| RootedPath::Snapshot(p.to_string());
         assert_eq!(

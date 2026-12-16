@@ -19,6 +19,9 @@ set -euo pipefail
 usage='usage: xdu-scan.sh CONF FILESET'
 conf=${1:?$usage}
 fileset=${2:?$usage}
+# The config alone decides the admin groups: a value exported by the caller does not
+# reach xdu when the config sets none.
+unset ADMIN_GROUP
 # shellcheck source=/dev/null
 source "$conf"
 
@@ -27,6 +30,9 @@ source "$conf"
 JOBS=${SLURM_CPUS_PER_TASK:-${CORES:?CORES is not set in $conf}}
 MIRROR=${MIRROR:-acl}
 KEEP=${KEEP:-5}
+# Passed even when empty, as none, so the run grants what the config says whatever the binary's
+# default: an xdu before 0.7.0 defaulted to support.
+ADMIN_GROUP=${ADMIN_GROUP:-none}
 [[ $KEEP =~ ^[0-9]+$ ]] || { echo "xdu-scan: KEEP must be a whole number, not '$KEEP'" >&2; exit 2; }
 
 # Resolved once, so repointing a current link mid-run cannot swap the binary.
@@ -85,7 +91,8 @@ live)
 esac
 
 echo "xdu-scan: $src -> $outdir with $JOBS jobs ($XDU)"
-"$XDU" "$src" -o "$outdir" -j "$JOBS" --mirror-permissions="$MIRROR" --allow-errors --apparent-size
+"$XDU" "$src" -o "$outdir" -j "$JOBS" --mirror-permissions="$MIRROR" \
+    --admin-group "$ADMIN_GROUP" --allow-errors --apparent-size
 
 # ln -sfn onto an existing link is not atomic; a rename over it is.
 ln -sfn "$(basename "$outdir")" "$INDEX_ROOT/.$fileset-latest.tmp"

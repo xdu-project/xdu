@@ -188,8 +188,8 @@ pub struct Access {
     pub euid: u32,
     /// The crawler's umask, which bounds every mode a run other than root's sets.
     pub umask: u32,
-    /// The group given read and search on every index directory, `--admin-group`.
-    pub admin_gid: Option<u32>,
+    /// The groups given read and search on every index directory, `--admin-group`.
+    pub admin_gids: Vec<u32>,
     /// The groups a crawler other than root may give a directory: its effective group and its
     /// supplementary groups.
     pub groups: Vec<u32>,
@@ -198,7 +198,7 @@ pub struct Access {
 impl Access {
     /// The calling process's access. The umask can only be read by setting it, so this sets
     /// and restores it, and must run before any thread exists.
-    pub fn of_process(mode: MirrorMode, admin_gid: Option<u32>) -> Access {
+    pub fn of_process(mode: MirrorMode, admin_gids: Vec<u32>) -> Access {
         // SAFETY: umask, geteuid and getegid cannot fail; the set-and-restore is not
         // observable by another thread because none exists yet.
         let (umask, euid, egid) = unsafe {
@@ -215,7 +215,7 @@ impl Access {
             mode,
             euid,
             umask,
-            admin_gid,
+            admin_gids,
             groups,
         }
     }
@@ -304,7 +304,8 @@ pub struct Shortfall {
     pub owner: bool,
     /// The source's group, which a crawler other than root could not give the directory.
     pub group: bool,
-    /// The admin group, which cannot share a partition directory with the source's group.
+    /// An admin group, which cannot share a partition directory with the source's group or
+    /// with another admin group.
     pub admin: bool,
 }
 
@@ -362,7 +363,7 @@ pub fn plan_dir_access(dir: IndexDir, access: &Access) -> DirAccess {
                     0o700 | (source.mode & 0o005)
                 }
             };
-            if let Some(gid) = access.admin_gid {
+            for &gid in &access.admin_gids {
                 entries.push(AclEntry {
                     tag: AclTag::Group,
                     id: gid,
@@ -380,17 +381,25 @@ pub fn plan_dir_access(dir: IndexDir, access: &Access) -> DirAccess {
         MirrorMode::Chown => {
             let mode = match dir {
                 IndexDir::Root => 0o755,
-                IndexDir::RootPartition => match access.admin_gid {
-                    Some(gid) if access.may_give_group(gid) => {
-                        group = Some(gid);
-                        0o750
+                // A directory has one group, so the first admin group the crawler may give
+                // reads `__root__`, and any other is a shortfall.
+                IndexDir::RootPartition => {
+                    match access
+                        .admin_gids
+                        .iter()
+                        .find(|&&gid| access.may_give_group(gid))
+                    {
+                        Some(&gid) => {
+                            group = Some(gid);
+                            shortfall.admin = access.admin_gids.iter().any(|&g| g != gid);
+                            0o750
+                        }
+                        None => {
+                            shortfall.admin = !access.admin_gids.is_empty();
+                            0o700
+                        }
                     }
-                    Some(_) => {
-                        shortfall.admin = true;
-                        0o700
-                    }
-                    None => 0o700,
-                },
+                }
                 IndexDir::Mirrors(source) => {
                     let group_perm = (source.mode >> 3) & 0o5;
                     shortfall.owner = source.uid != access.euid && (source.mode >> 6) & 0o5 != 0;
@@ -404,7 +413,7 @@ pub fn plan_dir_access(dir: IndexDir, access: &Access) -> DirAccess {
                     let admin_reads = |gid| {
                         (group == Some(gid) && group_perm == 0o5) || source.mode & 0o005 == 0o005
                     };
-                    shortfall.admin = access.admin_gid.is_some_and(|gid| !admin_reads(gid));
+                    shortfall.admin = access.admin_gids.iter().any(|&gid| !admin_reads(gid));
                     mode
                 }
             };
@@ -704,7 +713,7 @@ impl IndexSink for LocalSink {
         }
         if admin > 0 {
             notes.push(format!(
-                "{admin} index director{} not readable by the admin group: under \
+                "{admin} index director{} not readable by every admin group: under \
                  --mirror-permissions=chown a directory has one group",
                 if admin == 1 { "y is" } else { "ies are" }
             ));
@@ -1463,7 +1472,7 @@ mod tests {
             mode,
             euid,
             umask,
-            admin_gid: admin,
+            admin_gids: admin.into_iter().collect(),
             groups: vec![100, 300],
         }
     }
@@ -1580,6 +1589,47 @@ mod tests {
             plan_dir_access(source(1000, 300, 0o755), &tight).mode,
             0o700
         );
+    }
+
+    /// Several admin groups: one named entry each in the ACL mode; in the chown mode a
+    /// directory holds one group, so `__root__` takes the first the crawler may give and every
+    /// other admin group is a shortfall.
+    #[test]
+    fn test_plan_with_several_admin_groups() {
+        let mut acl = access(MirrorMode::Acl, 0, 0o077, None);
+        acl.admin_gids = vec![900, 901];
+        assert_eq!(
+            plan_dir_access(source(4242, 500, 0o750), &acl).acl,
+            Some(vec![
+                user(4242, 0o5),
+                group(500, 0o5),
+                group(900, 0o5),
+                group(901, 0o5)
+            ])
+        );
+        assert_eq!(
+            plan_dir_access(IndexDir::RootPartition, &acl).acl,
+            Some(vec![group(900, 0o5), group(901, 0o5)])
+        );
+
+        let mut chown = access(MirrorMode::Chown, 0, 0o077, None);
+        chown.admin_gids = vec![900, 901];
+        let loose = plan_dir_access(IndexDir::RootPartition, &chown);
+        assert_eq!((loose.group, loose.mode), (Some(900), 0o750));
+        assert!(loose.shortfall.admin, "901 cannot share 900's directory");
+        // Open to others, every admin group reads it.
+        let open = plan_dir_access(source(0, 500, 0o755), &chown);
+        assert!(!open.shortfall.admin);
+        // One admin group as the source's group still leaves the other short.
+        let one = plan_dir_access(source(0, 900, 0o750), &chown);
+        assert!(one.shortfall.admin);
+
+        // A user gives only its own groups (100 and 300): the first of those it names.
+        let mut user_run = access(MirrorMode::Chown, 1000, 0o022, None);
+        user_run.admin_gids = vec![900, 300];
+        let loose = plan_dir_access(IndexDir::RootPartition, &user_run);
+        assert_eq!((loose.group, loose.mode), (Some(300), 0o750));
+        assert!(loose.shortfall.admin);
     }
 
     #[test]

@@ -1596,6 +1596,102 @@ fn test_mirror_permissions_chown_copies_each_source_directory_group_access() {
     }
 }
 
+/// Several admin groups each get a named entry on every index directory, and the manifest
+/// records them all, with the first in the single-name field an older xdu reads. Without
+/// `--admin-group` no group is granted. A `--partition` run naming the same groups in another
+/// order is the same setting; one naming fewer is refused.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_admin_group_takes_a_list_and_defaults_to_none() {
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("source");
+    fs::create_dir_all(source.join("a")).unwrap();
+    create_test_file(&source.join("a/1"), 10).unwrap();
+    // A loose file, so the index has a __root__ partition.
+    create_test_file(&source.join("loose"), 10).unwrap();
+    // SAFETY: getegid cannot fail.
+    let crawler_gid = unsafe { libc::getegid() };
+    // Two gids the test needs no membership of: a named ACL entry may name any group.
+    let (g1, g2) = (crawler_gid.to_string(), "0".to_string());
+    let named_groups = |index: &std::path::Path, dir: &str| -> Vec<u32> {
+        let mut ids: Vec<u32> = acl_of(&index.join(dir))
+            .into_iter()
+            .filter(|e| e.0 == 0x08)
+            .map(|e| e.2)
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    let none = tmp.path().join("none");
+    let (_, err, ok) = run_xdu(&[
+        "--mirror-permissions",
+        "-o",
+        none.to_str().unwrap(),
+        source.to_str().unwrap(),
+    ]);
+    if !ok && err.contains("needs POSIX ACLs") {
+        eprintln!("skipped: no POSIX ACLs on {}", tmp.path().display());
+        return;
+    }
+    assert!(ok, "xdu failed: {err}");
+    assert_eq!(
+        named_groups(&none, ""),
+        Vec::<u32>::new(),
+        "no admin group by default"
+    );
+    assert_eq!(named_groups(&none, "__root__"), Vec::<u32>::new());
+    let manifest = fs::read_to_string(none.join("_xdu.json")).unwrap();
+    assert!(manifest.contains(r#""admin_groups": []"#), "{manifest}");
+
+    let index = tmp.path().join("index");
+    let list = format!("{g1},{g2}");
+    let (_, err, ok) = run_xdu(&[
+        "--mirror-permissions",
+        "--admin-group",
+        &list,
+        "-o",
+        index.to_str().unwrap(),
+        source.to_str().unwrap(),
+    ]);
+    assert!(ok, "xdu failed: {err}");
+    let mut want = vec![crawler_gid, 0];
+    want.sort();
+    want.dedup();
+    for dir in ["", "__root__"] {
+        assert_eq!(named_groups(&index, dir), want, "{dir:?}");
+    }
+    assert!(named_groups(&index, "a").contains(&0));
+    let manifest = fs::read_to_string(index.join("_xdu.json")).unwrap();
+    assert!(
+        manifest.contains(&format!(r#""admin_group": "{g1}""#)),
+        "{manifest}"
+    );
+    assert!(manifest.contains(r#""admin_groups": ["#), "{manifest}");
+
+    let reordered = format!("{g2},{g1}");
+    let base = [
+        "-p",
+        "a",
+        "-o",
+        index.to_str().unwrap(),
+        source.to_str().unwrap(),
+    ];
+    let (_, err, ok) = run_xdu(&[&["--admin-group", &reordered][..], &base].concat());
+    assert!(ok, "the same groups in another order: {err}");
+    let manifest = fs::read_to_string(index.join("_xdu.json")).unwrap();
+    assert!(
+        manifest.contains(&format!(r#""admin_group": "{g1}""#)),
+        "the recorded order is kept, so under chown __root__ keeps its group: {manifest}"
+    );
+    let (_, err, ok) = run_xdu(&[&["--admin-group", &g1][..], &base].concat());
+    assert!(!ok);
+    assert!(
+        err.contains("run without --partition to change it"),
+        "{err}"
+    );
+}
+
 /// `--admin-group` needs mirroring, and a group named on the command line must exist.
 #[test]
 fn test_admin_group_is_checked() {

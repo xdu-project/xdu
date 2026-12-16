@@ -46,6 +46,12 @@ marker records the error count, and `xdu-inspect` reports it. Sizes are apparent
 GPFS snapshot a file's block count is not its usage: a 14 MB file reports 512 bytes, so the default
 disk-usage sizes of a snapshot index are meaningless.
 
+`ADMIN_GROUP` names the groups given read and search on every index directory, comma-separated,
+and is passed as `--admin-group`; unset or empty passes `none`, so no group is granted whatever
+the binary's own default. A list needs an xdu that takes one; 0.7.0-beta.1 takes a single group
+and fails a run naming several before writing any index content; the empty directory that run
+leaves is pruned by the next successful one.
+
 After a successful run, the fileset keeps its newest `KEEP` complete indexes (default 5; 0 keeps
 every one), ranked by when each marker was written, and loses the rest along with any index with no
 marker, left by a run that failed or was cancelled. The index `-latest` names is never removed, and
