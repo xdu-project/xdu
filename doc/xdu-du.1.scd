@@ -62,7 +62,10 @@ _PATH_
 	/data/scratch/alice is read as /data/.snapshots/@GMT-1/scratch/alice. A
 	path outside the crawl root, and outside the live tree a snapshot root
 	stands for, earns a warning, since no file of the index can lie under it.
-	Both need the index's \_xdu.json, so an S3 index's paths are read as given.
+	The crawl root is recorded with symlinks resolved, so a path outside it as
+	given is tried again with symlinks resolved in the part that exists, as
+	/var is read as /private/var on macOS. All of this needs the index's
+	\_xdu.json, so an S3 index's paths are read as given.
 
 *--help*
 	Print help information. *-h* means *--human-readable*, as in *du*(1).

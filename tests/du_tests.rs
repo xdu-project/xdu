@@ -12,8 +12,11 @@ use common::{build_index, run_with_stdin};
 
 #[test]
 fn test_live_path_reads_its_snapshot_copy() {
-    let tree = TempDir::new().unwrap();
-    let snap = tree.path().join(".snapshots/@GMT-1");
+    let tmp = TempDir::new().unwrap();
+    // Canonical, as the crawler records its root, so the messages below name the paths as
+    // given; a path through a symlink is the next test's.
+    let tree = tmp.path().canonicalize().unwrap();
+    let snap = tree.join(".snapshots/@GMT-1");
     fs::create_dir_all(snap.join("lab/alice")).unwrap();
     fs::create_dir_all(snap.join("lab/bob")).unwrap();
     fs::write(snap.join("lab/alice/a.dat"), vec![b'a'; 100]).unwrap();
@@ -22,7 +25,7 @@ fn test_live_path_reads_its_snapshot_copy() {
     build_index(&snap, index.path());
     let i = index.path().to_str().unwrap();
 
-    let live = tree.path().join("lab/alice");
+    let live = tree.join("lab/alice");
     let live = live.to_str().unwrap();
     let stored = snap.join("lab/alice");
     let stored = stored.to_str().unwrap();
@@ -42,7 +45,7 @@ fn test_live_path_reads_its_snapshot_copy() {
     assert!(!err.contains("note:"), "{err}");
 
     // The live parent of the snapshot directory is the whole index.
-    let top = tree.path().to_str().unwrap();
+    let top = tree.to_str().unwrap();
     let (out, _, ok) = run_with_stdin("xdu-du", &["-i", i, top], None);
     assert!(ok);
     assert_eq!(out, format!("120\t{top}\n"));
@@ -55,6 +58,38 @@ fn test_live_path_reads_its_snapshot_copy() {
         err.contains("/nowhere/else is outside the index's root"),
         "{err}"
     );
+}
+
+/// A path through a symlink, as macOS's `/var` is to `/private/var`, matches no stored row as
+/// typed, since the crawler records its root canonicalized; it is read resolved, both as a
+/// live path mapped into the snapshot and as a path inside the root.
+#[test]
+fn test_path_through_a_symlink_is_resolved() {
+    let tmp = TempDir::new().unwrap();
+    let tree = tmp.path().canonicalize().unwrap().join("tree");
+    let snap = tree.join(".snapshots/@GMT-1");
+    fs::create_dir_all(snap.join("lab/alice")).unwrap();
+    fs::write(snap.join("lab/alice/a.dat"), vec![b'a'; 100]).unwrap();
+    let index = TempDir::new().unwrap();
+    build_index(&snap, index.path());
+    let i = index.path().to_str().unwrap();
+    let link = tmp.path().canonicalize().unwrap().join("link");
+    std::os::unix::fs::symlink(&tree, &link).unwrap();
+
+    // The live path does not exist; only its ancestor through the link does.
+    let live = link.join("lab/alice");
+    let live = live.to_str().unwrap();
+    let (out, err, ok) = run_with_stdin("xdu-du", &["-i", i, live], None);
+    assert!(ok, "{err}");
+    assert_eq!(out, format!("100\t{live}\n"), "{err}");
+    assert!(!err.contains("outside"), "{err}");
+
+    let inside = link.join(".snapshots/@GMT-1/lab/alice");
+    let inside = inside.to_str().unwrap();
+    let (out, err, ok) = run_with_stdin("xdu-du", &["-i", i, inside], None);
+    assert!(ok, "{err}");
+    assert_eq!(out, format!("100\t{inside}\n"), "{err}");
+    assert!(err.contains("with symlinks resolved"), "{err}");
 }
 
 // ---- directory summaries ------------------------------------------------------------------

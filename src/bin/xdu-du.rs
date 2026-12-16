@@ -5,7 +5,7 @@ use clap::Parser;
 
 use xdu::cli::XduDuArgs;
 use xdu::du::DuIndex;
-use xdu::layout::{Manifest, RootedPath};
+use xdu::layout::{Manifest, RootedPath, resolve_existing_prefix};
 use xdu::summary::{summary_source, summary_source_s3};
 use xdu::{IndexLocator, format_bytes, open_index_marked};
 
@@ -64,15 +64,27 @@ fn main() -> Result<()> {
             };
             let mut stored = shown.to_string();
             if let Some(ref m) = manifest {
-                match m.locate(shown) {
-                    RootedPath::Snapshot(p) => {
+                // The root is stored canonicalized, so a path through a symlink is tried again
+                // resolved before it is called outside.
+                let mut located = (m.locate(shown), shown.to_string());
+                if located.0 == RootedPath::Outside
+                    && let Some(resolved) = resolve_existing_prefix(shown)
+                {
+                    located = (m.locate(&resolved), resolved);
+                }
+                match located {
+                    (RootedPath::Snapshot(p), _) => {
                         eprintln!("note: {shown} is read as {p}, its copy in the snapshot indexed");
                         stored = p;
                     }
-                    RootedPath::Outside => {
+                    (RootedPath::Inside, resolved) if resolved != shown => {
+                        eprintln!("note: {shown} is read as {resolved}, with symlinks resolved");
+                        stored = resolved;
+                    }
+                    (RootedPath::Inside, _) => {}
+                    (RootedPath::Outside, _) => {
                         eprintln!("warning: {shown} is outside the index's root {}", m.root);
                     }
-                    RootedPath::Inside => {}
                 }
             }
             paths.push((shown.to_string(), stored));

@@ -376,6 +376,30 @@ impl Manifest {
     }
 }
 
+/// `path` with symlinks resolved in its longest existing ancestor and the rest appended, or
+/// `None` when it is not absolute, not UTF-8 once resolved, or already canonical. The crawler
+/// records its root canonicalized, so a path through a symlink, such as macOS's `/var` for
+/// `/private/var`, matches no stored row as typed; the part below a live root need not exist,
+/// since the index may hold it only under a snapshot.
+pub fn resolve_existing_prefix(path: &str) -> Option<String> {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut base = path;
+    let mut rest: Vec<&OsStr> = Vec::new();
+    let real = loop {
+        if let Ok(real) = base.canonicalize() {
+            break real;
+        }
+        rest.push(base.file_name()?);
+        base = base.parent()?;
+    };
+    let resolved = rest.iter().rev().fold(real, |p, name| p.join(name));
+    let resolved = resolved.to_str()?.to_string();
+    (resolved != path.to_str()?).then_some(resolved)
+}
+
 /// The split spec a local index was built with; the flat layout when it has no manifest.
 pub fn index_split_spec(index: &Path) -> Result<SplitSpec> {
     Ok(Manifest::load(index)?.map(|m| m.split).unwrap_or_default())
@@ -1094,6 +1118,28 @@ mod tests {
 
     /// A live path is read as its copy in the snapshot the index was built from; a path under
     /// the root is left alone, and one under neither is outside.
+    /// A symlink in the existing part of a path is resolved and the missing rest appended; a
+    /// canonical or relative path gives `None`.
+    #[test]
+    fn test_resolve_existing_prefix() {
+        let tmp = TempDir::new().unwrap();
+        let real = tmp.path().canonicalize().unwrap().join("real");
+        fs::create_dir_all(real.join("a")).unwrap();
+        let link = tmp.path().canonicalize().unwrap().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let s = |p: &Path| p.to_str().unwrap().to_string();
+        assert_eq!(
+            resolve_existing_prefix(&s(&link.join("a"))),
+            Some(s(&real.join("a")))
+        );
+        assert_eq!(
+            resolve_existing_prefix(&s(&link.join("missing/deeper"))),
+            Some(s(&real.join("missing/deeper")))
+        );
+        assert_eq!(resolve_existing_prefix(&s(&real.join("a"))), None);
+        assert_eq!(resolve_existing_prefix("relative/path"), None);
+    }
+
     #[test]
     fn test_manifest_locate() {
         let mut m = Manifest {
