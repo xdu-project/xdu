@@ -7,7 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use arrow::datatypes::Schema;
@@ -20,8 +20,8 @@ use rayon::ThreadPoolBuilder;
 use xdu::cli::{AdminGroups, MirrorMode, XduArgs};
 use xdu::crawl::{
     Access, CrawlStats, EntryError, IndexSink, LocalSink, PartitionBuffer, SplitSkip, TopEntry,
-    apply_file_access, build_split_work_queue, classify_io_error, completion_marker_contents_for,
-    file_measurements, lossy_path, remove_stale_partition,
+    apply_file_access, build_split_work_queue, classify_io_error, file_measurements, join_drivers,
+    lossy_path, prepare_local_outdir, remove_stale_partitions, run_marker,
 };
 use xdu::layout::{
     MANIFEST_FILE, MANIFEST_VERSION, Manifest, SnapshotDirs, SplitPoint, SplitSpec, is_nested,
@@ -31,7 +31,7 @@ use xdu::s3::{IndexLocator, ProcessEnv, S3Settings, S3Sink};
 use xdu::{
     INDEX_FORMAT_VERSION, LogLevel, NESTED_INDEX_FORMAT_VERSION, ROOT_PARTITION, SizeMode,
     format_bytes, format_count, format_log_record, format_partition_progress, format_speed,
-    get_schema, parse_size, resolve_group, summary_claim_lines,
+    get_schema, parse_size, resolve_group,
 };
 
 /// Crawl a directory tree using concurrent per-partition walks with a shared thread pool.
@@ -57,19 +57,6 @@ use xdu::{
 /// `main` only on the success path, so an index this run abandons carries no
 /// attestation, while a run rejected before it crawls leaves the previous marker intact.
 /// Every write goes through `sink`, a local directory or an S3 prefix.
-/// Short label for the size mode in the run-start log record.
-///
-/// Mirrors the flag that selected it (`--apparent-size`, `--block-size SIZE`), defaulting
-/// to disk usage. Bin-local: only this binary's log renders it, and the record shape —
-/// including this token — is locked by the log-shape integration test.
-fn size_mode_label(mode: SizeMode) -> String {
-    match mode {
-        SizeMode::DiskUsage => "disk-usage".to_string(),
-        SizeMode::ApparentSize => "apparent-size".to_string(),
-        SizeMode::BlockRounded(block_size) => format!("block-rounded({block_size})"),
-    }
-}
-
 fn crawl(
     top_dir: &Path,
     sink: &Arc<dyn IndexSink>,
@@ -154,7 +141,7 @@ fn crawl(
             filter_desc
         );
     } else {
-        let mut opts = format!("jobs={jobs}, size={}", size_mode_label(size_mode));
+        let mut opts = format!("jobs={jobs}, size={}", size_mode.label());
         if allow_errors {
             opts.push_str(", allow-errors");
         }
@@ -643,29 +630,7 @@ fn crawl(
             })
             .collect();
 
-        // Wait for all drivers and propagate errors
-        let mut first_error: Option<anyhow::Error> = None;
-        for handle in handles {
-            match handle.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    if first_error.is_none() {
-                        first_error = Some(e);
-                    }
-                }
-                // Reachable only under unwind (tests/debug); release sets panic="abort".
-                Err(_) => {
-                    if first_error.is_none() {
-                        first_error = Some(anyhow::anyhow!("Driver thread panicked"));
-                    }
-                }
-            }
-        }
-
-        if let Some(e) = first_error {
-            return Err(e);
-        }
-        Ok(())
+        join_drivers(handles)
     })?;
 
     global_bar.finish_and_clear();
@@ -831,10 +796,7 @@ fn run(is_tty: bool) -> Result<()> {
     };
     let (sink, local_outdir, mirror) = match IndexLocator::parse(args.outdir.as_os_str())? {
         IndexLocator::Local(outdir) => {
-            fs::create_dir_all(&outdir).with_context(|| {
-                format!("Failed to create output directory: {}", outdir.display())
-            })?;
-            let outdir = outdir.canonicalize()?;
+            let outdir = prepare_local_outdir(&outdir)?;
             let recorded = Manifest::load(&outdir)?;
             let mirror = mirror_access(&args, recorded.as_ref())?;
             let mut sink = LocalSink::new(outdir.clone());
@@ -910,7 +872,7 @@ fn run(is_tty: bool) -> Result<()> {
             snapshots.describe()
         );
     }
-    let size_label = size_mode_label(size_mode);
+    let size_label = size_mode.label();
     if let Some(ref m) = existing
         && args.partition.is_some()
         && !m.size_mode.is_empty()
@@ -1003,25 +965,17 @@ fn run(is_tty: bool) -> Result<()> {
         // A full run owns the whole index: a partition that is no longer a split point
         // would otherwise be read beside the one that now holds its files.
         if partition_filter.is_none() {
-            let keep: HashSet<&str> = keys
-                .iter()
-                .map(String::as_str)
-                .chain([ROOT_PARTITION])
-                .collect();
-            for key in &existing_partitions {
-                if !keep.contains(key.as_str()) {
-                    let n = remove_stale_partition(outdir, key)?;
-                    if n > 0 && is_tty {
-                        eprintln!(
-                            "{:>12} stale partition {} ({} chunks)",
-                            style("Removed").yellow().bold(),
-                            key,
-                            n
-                        );
-                    } else if n > 0 {
-                        let msg = format!("Removed stale partition {} ({} chunks)", key, n);
-                        eprintln!("{}", format_log_record(LogLevel::Info, &msg));
-                    }
+            for (key, n) in remove_stale_partitions(outdir, &existing_partitions, &keys)? {
+                if is_tty {
+                    eprintln!(
+                        "{:>12} stale partition {} ({} chunks)",
+                        style("Removed").yellow().bold(),
+                        key,
+                        n
+                    );
+                } else {
+                    let msg = format!("Removed stale partition {} ({} chunks)", key, n);
+                    eprintln!("{}", format_log_record(LogLevel::Info, &msg));
                 }
             }
         }
@@ -1043,20 +997,7 @@ fn run(is_tty: bool) -> Result<()> {
     }
 
     let elapsed = start_time.elapsed();
-    let mut summary_info = if stats.pruned > 0 {
-        format!(", pruned {} stale", stats.pruned)
-    } else {
-        String::new()
-    };
-    if stats.vanished > 0 {
-        summary_info.push_str(&format!(", {} vanished", stats.vanished));
-    }
-    if stats.errors > 0 {
-        summary_info.push_str(&format!(", {} errors", stats.errors));
-    }
-    if stats.lossy_paths > 0 {
-        summary_info.push_str(&format!(", {} non-UTF-8", stats.lossy_paths));
-    }
+    let summary_info = stats.summary_suffix();
 
     if is_tty {
         eprintln!(
@@ -1098,19 +1039,12 @@ fn run(is_tty: bool) -> Result<()> {
     // run alone. A partition-scoped run (--partition) still clears the marker and rewrites
     // it from its own stats, so a later clean run over one partition records errors=0 and
     // retires the warning while other partitions' skipped regions remain unindexed.
-    let completed_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
     let format = if is_nested(&keys) {
         NESTED_INDEX_FORMAT_VERSION
     } else {
         INDEX_FORMAT_VERSION
     };
-    let mut marker = completion_marker_contents_for(&stats, completed_at, format);
-    if summaries {
-        marker.push_str(&summary_claim_lines(&top_dir));
-    }
+    let marker = run_marker(&stats, format, summaries.then_some(top_dir.as_path()));
     sink.write_marker(&marker)?;
 
     // The run is attested; say so on the record. The `Completed` summary above already

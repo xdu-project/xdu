@@ -124,6 +124,109 @@ setting, and every later run applies it.
 (`crawl::remove_stale_partition`) and the manifest is saved. If any error was not tolerated the run
 exits non-zero with the marker absent. Otherwise it writes `.xdu-complete` last.
 
+## The catalog crawl (`xdu-vast`, experimental)
+
+`xdu-vast` writes the index `xdu --apparent-size` writes, but takes each entry's metadata from a
+snapshot of the VAST Catalog instead of walking the tree. It is built but not shipped: it is not in
+the release tarball, `install.sh`, `check.sh` or the `Dockerfile`.
+
+It is two processes. The catalog's only client is the `vastdb` Python SDK, so a Python **reader**
+(`contrib/vast/xdu_vast_reader.py`) queries it and writes Parquet scratch files. The Rust
+**writer** builds the index from those with the code `xdu` uses (`PartitionBuffer`, `LocalSink`,
+`DirRollup`, the manifest and the marker), so the two tools cannot drift on the index format.
+
+```
+xdu-vast (Rust)                           xdu_vast_reader.py (Python, vastdb)
+1. pre-flight: canonical root, outdir
+   outside it, manifest flat and unmirrored
+2. ── snapshots ROOT ──────────────────▶  newest bc_table_* name
+3. ── scan --snapshot S --outdir T ────▶  one catalog query for all of ROOT; into T:
+                                            root.parquet      ROOT's own row
+                                            toplevel.parquet  depth-1 names and kinds
+                                            p-<hex key>-NNNNNN.parquet  rows by partition
+4. top level → build_split_work_queue,
+   check_top_level, preflight; clear marker
+5. -j drivers, per partition: DuckDB reads
+   root.parquet and the partition's pieces
+   ORDER BY string_split(path, '/') →
+   vast::ingest_partition → PartitionBuffer
+6. stale partitions, manifest, marker with
+   source=vast-catalog and snapshot=S
+```
+
+**One query.** A catalog query costs about a full scan of the catalog however few rows it returns
+(about 60 s on Roberts), so a query per partition made a two-partition tree take 150 s where one
+query takes 21 s. The reader asks once for every file, directory and symlink whose `parent_path`
+starts with ROOT, fanned out over the cluster's data VIPs with `limit_rows_per_sub_split` as in
+vastsnapcomp. ROOT's own row is a second, small query: the SDK rejects an OR across two columns.
+Symlinks serve only the top-level listing, which the work queue needs as `xdu` sees it.
+
+**Paths.** The catalog stores the NFS export path (`/project/...`). The reader finds ROOT's mount
+in `/proc/self/mountinfo`, maps the export root back to the mount point on every row, and refuses a
+row outside the export. ROOT is canonical, as `xdu` stores it, so `realpath` of a symlinked working
+directory does not change which mount is read.
+
+**Bounded memory, threaded writes.** Rows wait in per-partition buffers of at most
+`--buffer-rows` rows together (1M); a partition whose buffer fills a row group, or the largest
+partitions once the total passes the budget, go to a pool of `--writer-threads` (4) that add each
+as one row group to the partition's open file. A file closes after `--row-groups-per-file` (64), and
+the least recently written closes past `--max-open` (256). Converting catalog batches to rows runs
+on `--convert-threads` (4), so the main thread only receives from vastdb. A piece per flush wrote
+264,523 files of about 2,900 rows for the whole of `/nfs/roberts/project`, and in a profile of an
+11.6M-entry scan the main thread spent 24% in `pq.write_table`, 16% converting and 18% splitting
+by partition, against 34% waiting for the catalog. pyarrow releases the GIL while it encodes, so
+the pools overlap with the read. A split into partitions takes each run's rows rather than slicing
+them, since a slice holds its whole parent batch: that leak took a whole-project run to its 64 GiB
+limit.
+
+**Walk order.** `DirRollup` streams: it closes a directory's row when the walk leaves it, so a
+directory whose files arrive in two runs gets two rows, and a `dir_mode` noted where no file
+follows is dropped. The catalog returns rows in no useful order, so DuckDB sorts each partition by
+path components, which gives each subtree contiguously, depth first. `root.parquet` joins every
+partition's sort, so the chain of directories from ROOT down carries modes, as the walk's `lstat`
+of that chain does.
+
+**Placement** (`vast::place`). Every row is checked against the walk's rules rather than trusted:
+a directory on the chain from ROOT to the partition is kept for its mode; a row inside the partition
+is kept; `__root__` takes only ROOT's direct children; a directory component named in
+`SnapshotDirs` skips the row; anything else fails the run. A mode is masked to `0o7777` and a time
+floors from nanoseconds to seconds (`div_euclid`, so a time before 1970 floors as `lstat`'s does).
+
+**Stale rows.** The catalog can hold more than one row under a path. Two cases turned up on
+`/nfs/roberts/project`, each stopping a whole-project run: a file with two rows of one handle
+(`phandle`) and creation time, differing only in a ctime a day apart; and a conda file replaced by a
+rename, whose old inode, still linked from the package cache, kept a row under the path with an
+older handle and ctime. A directory holds one entry of a name, so all but one row is stale. The
+reader passes each row's handle, the partition sort puts a path's rows newest ctime first, and
+`ingest_partition` keeps the first, leaves out the rest and counts them in each partition's log
+line and the marker's `catalog_stale_rows`. A row vastdb delivered twice after a dropped connection
+is the same case. Two handles tied on the newest ctime leave nothing to choose by, so that fails
+the run. `--duplicates FILE` writes every row of every repeated path as CSV, marked `kept`,
+`stale` or `tie`, with its metadata in nanoseconds and its handle, whether or not the run
+succeeds, so a failed run still names what stopped it.
+
+**Measured against `xdu`.** `contrib/vast/compare_indexes.py` compares the two indexes by
+partition, file row (all eight columns), directory summary merged by path, manifest and marker. On
+`repos/` and on a tree of edge cases (hard links, a symlink, a newline, a space and `é` in names,
+modes 750 and 700, empty files and directories) the indexes are identical but for the marker's
+two extra keys. On `/nfs/roberts/project/support`, 8 cores, run as a user: `xdu-vast` 64 s and
+7.3 GB peak, `xdu` 303 s and 24.5 GB; the rows the user could read matched outside the directories
+written to after the snapshot.
+
+**Limits.** Each is measured, not assumed:
+
+- Apparent size only. The catalog's `used` is not `st_blocks`×512.
+- No setuid, setgid or sticky bit. `nfs_mode_bits` holds the permission bits, so a 4755 file reads
+  755 and a 2770 directory 770, in its row and in `dir_mode`; 223,015 directories of
+  `/nfs/roberts/project/support` are setgid. `compare_indexes.py` lists these apart.
+- The index shows the tree at the snapshot: VAST takes one every 90 minutes and it reaches the
+  catalog 5 to 10 minutes later.
+- Flat, local output only. Nested split points, `--partition`, `--mirror-permissions` and `s3://`
+  are refused.
+- The catalog lists every entry, whatever the runner can read. Run as a user on that fileset, it
+  indexed 566,075 files in directories `xdu` could not open, so its output needs the protection a
+  root-run index gets.
+
 ## Reading the index
 
 Every reader opens DuckDB through `engine::open_connection`, which turns extension autoinstall and
@@ -193,7 +296,7 @@ tested without a terminal or a filesystem walk lives in the library.
 |--------|---------|
 | `lib.rs` | Shared core. The index schema (`get_schema`), layout constants (`ROOT_PARTITION`, `COMPLETION_MARKER`, `RESERVED_INDEX_NAMES`, format versions), index globs and `parquet_source`, `open_index`, the completion-marker reads and gates for local and S3 indexes, `SizeMode`, `SortMode`, `QueryFilters` (filters to SQL), size and mode parsing, user and group name resolution, output formatting, and the log-record format. |
 | `cli.rs` | The single clap definition of every binary's arguments (`XduArgs`, `XduFindArgs`, `XduViewArgs`, `XduRmArgs`, `XduDuArgs`, `XduDiffArgs`, and `SelectArgs` shared by `XduCpArgs`/`XduMvArgs`). Completions and man pages describe exactly this. |
-| `crawl.rs` | The crawler's testable parts: work-queue construction and reserved-name refusal, `SplitSkip` (which directories a walker prunes), per-file measurement and lossy path conversion, error classification, `PartitionBuffer`, the `IndexSink` trait with `LocalSink`, chunk naming and stale-chunk pruning, `remove_stale_partition`, and the completion marker's clear and write. |
+| `crawl.rs` | The crawler's testable parts: work-queue construction and reserved-name refusal, `SplitSkip` (which directories a walker prunes), per-file measurement and lossy path conversion, error classification, `PartitionBuffer`, the `IndexSink` trait with `LocalSink`, chunk naming and stale-chunk pruning, `remove_stale_partition`, and the completion marker's clear and write. Also the run sequencing `xdu` and `xdu-vast` share: `prepare_local_outdir`, `join_drivers`, `remove_stale_partitions`, `run_marker` and `CrawlStats::summary_suffix`. |
 | `layout.rs` | Nested partitions: `SplitSpec`, the `_xdu.json` `Manifest`, `resolve_split_points` (spec plus live tree to split points), `list_partitions` (partition keys present in an index), and the SQL that maps a chunk's file name back to its partition or top-level key. Also `SNAPSHOT_DIR`. |
 | `engine.rs` | The only place a DuckDB connection is opened. Turns autoinstall and autoload off, locates the shipped extension directory (`XDU_EXTENSION_DIR`, else `<exe>/../../lib/xdu/extensions`), loads extensions by path, caps DuckDB's memory at `XDU_MEMORY_LIMIT` or 80% of the least cgroup limit up the hierarchy, spills under `XDU_TEMP_DIR`, else `$TMPDIR`, else `/tmp`, and opens the S3 reader connection with a bound `CREATE SECRET` and pinned TLS verification. `clippy.toml` forbids opening a connection anywhere else. |
 | `s3.rs` | S3 support: `IndexLocator` (local path or `s3://`, classified on raw bytes), `S3Settings` (the one resolver for credentials, region, endpoint and CA bundle, used by both writer and readers), and `S3Sink`, the crawler's S3 destination. |
@@ -204,6 +307,7 @@ tested without a terminal or a filesystem walk lives in the library.
 | `diff.rs` | Index comparison shared by `xdu-diff` and `xdu-view --compare`: crawl-root discovery, the choice of comparison units, and the per-unit join SQL with its status labels. |
 | `select.rs` | Selection for `xdu-cp`/`xdu-mv`: S3 refusal, marker gates, glob and partition-name checks, the one bound path-ordered statement, and `holds_live`, the `--safe` re-check. |
 | `relocate.rs` | Action for `xdu-cp`/`xdu-mv`: the `--root`/`--into` mapping, whole-set refusals before any write, the confirmation prompt, the ordered executor on a local pool, per-file outcomes and the summary. Entry points `run_cp` and `run_mv`. |
+| `vast.rs` | `xdu-vast`'s testable parts: the scratch-file names shared with the reader, the partition sort statement, `place` (the walk's placement rules applied to catalog rows), `ingest_partition` (sorted rows into a `PartitionBuffer`), the top-level listing, and the marker's `source` and `snapshot` lines. |
 | `atomic_fs.rs` | Filesystem primitives that never replace or truncate a file: component-by-component `O_NOFOLLOW` walks, `rename_noreplace` (`renameat2`, else a checked `linkat`), `copy_atomic` (temp file, flush, no-replace publish), same-filesystem and cross-filesystem moves, directory flushing, and a fault-injection seam for tests. |
 
 ### Binaries
@@ -211,6 +315,7 @@ tested without a terminal or a filesystem walk lives in the library.
 | Binary | Source | Notes |
 |--------|--------|-------|
 | `xdu` | `src/bin/xdu.rs` | Argument handling, pre-flight, the pool and driver threads, progress output, and run sequencing around `crawl`. |
+| `xdu-vast` | `src/bin/xdu-vast.rs` | Experimental, not shipped. Runs the reader, then the drivers over its scratch files, and owns the scratch directory's removal. |
 | `xdu-find` | `src/bin/xdu-find.rs` | Filters to SQL, output formats, `--count` and `--top`. |
 | `xdu-du` | `src/bin/xdu-du.rs` | Totals per top-level directory or path prefix. |
 | `xdu-view` | `src/bin/xdu-view.rs` | ratatui/crossterm TUI: list and tree modes, interactive filters, file preview, compare mode. Restores the terminal on every exit path, including panic. Queries live in `view_query.rs`. |
@@ -231,6 +336,7 @@ version and pinned extension set, and checks that the shipped extensions load.
 |------|---------|
 | `doc/*.scd` | Man page sources (scdoc), one per tool. Rendered into `share/` at build time. |
 | `tests/` | Integration tests that drive the real binaries against temporary trees; see `TESTSUITE.md`. |
+| `contrib/vast/` | `xdu-vast`'s catalog reader, its tests, and `compare_indexes.py`; see its `README.md`. |
 | `bench/` | Crawl benchmark: synthetic tree generator, runner, scenarios and baseline. |
 | `packaging/`, `install.sh`, `Dockerfile`, `build.sh` | Release tarballs, installer, container image, RPM spec, extension checks. |
 | `clippy.toml`, `rust-toolchain.toml`, `.cargo/config.toml` | Lint rules (no DuckDB connection outside `engine.rs`), pinned toolchain, static libstdc++ linking. |

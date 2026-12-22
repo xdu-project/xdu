@@ -96,6 +96,11 @@ path = "src/bin/xdu-query.rs"
 name = "xdu-inspect"
 path = "src/bin/xdu-inspect.rs"
 
+# Experimental: built, but not in the release tarball, install.sh, check.sh or the Dockerfile.
+[[bin]]
+name = "xdu-vast"
+path = "src/bin/xdu-vast.rs"
+
 [[bin]]
 name = "gen-completions"
 path = "src/bin/gen-completions.rs"

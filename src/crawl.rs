@@ -105,6 +105,20 @@ pub fn completion_marker_contents_for(
     )
 }
 
+/// The marker body for a run finishing now, stamped with `format`, with the directory-summary
+/// claim for `summary_root` when the run may make it. A crawler appends its own keys after it.
+pub fn run_marker(stats: &CrawlStats, format: u32, summary_root: Option<&Path>) -> String {
+    let completed_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut body = completion_marker_contents_for(stats, completed_at, format);
+    if let Some(root) = summary_root {
+        body.push_str(&crate::summary_claim_lines(root));
+    }
+    body
+}
+
 /// Write the completion marker. Only ever called on a run's success path.
 pub fn write_completion_marker(index: &Path, contents: &str) -> Result<()> {
     let path = completion_marker_path(index);
@@ -881,6 +895,56 @@ pub fn remove_stale_partition(outdir: &Path, key: &str) -> Result<usize> {
     Ok(removed)
 }
 
+/// Remove every partition in `existing` that is neither one of `keys` nor `__root__`, and
+/// return each one that held chunks with its chunk count, for the caller to report.
+///
+/// Only a full run calls this, for the reason `remove_stale_partition` gives.
+pub fn remove_stale_partitions(
+    outdir: &Path,
+    existing: &[String],
+    keys: &[String],
+) -> Result<Vec<(String, usize)>> {
+    let keep: HashSet<&str> = keys
+        .iter()
+        .map(String::as_str)
+        .chain([ROOT_PARTITION])
+        .collect();
+    let mut removed = Vec::new();
+    for key in existing {
+        if !keep.contains(key.as_str()) {
+            let n = remove_stale_partition(outdir, key)?;
+            if n > 0 {
+                removed.push((key.clone(), n));
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// Create a local index directory if it is missing, and return its canonical path, which the
+/// manifest and every later comparison use.
+pub fn prepare_local_outdir(outdir: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(outdir)
+        .with_context(|| format!("Failed to create output directory: {}", outdir.display()))?;
+    Ok(outdir.canonicalize()?)
+}
+
+/// Join a run's driver threads and return the first error any of them returned, or a panic as
+/// one. Every handle is joined, so no driver outlives the run's error.
+pub fn join_drivers(handles: Vec<std::thread::ScopedJoinHandle<'_, Result<()>>>) -> Result<()> {
+    let mut first_error: Option<anyhow::Error> = None;
+    for handle in handles {
+        let result = handle
+            .join()
+            // Reachable only under unwind (tests/debug); release sets panic="abort".
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Driver thread panicked")));
+        if let (Err(e), None) = (result, &first_error) {
+            first_error = Some(e);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
 /// The chunk filename that is written first, before atomic finalization.
 ///
 /// Zero-padded sequential ids give a deterministic, gap-free chunk sequence that
@@ -1035,6 +1099,25 @@ impl CrawlStats {
         self.vanished += other.vanished;
         self.errors += other.errors;
         self.lossy_paths += other.lossy_paths;
+    }
+
+    /// The `, pruned N stale, N vanished, N errors, N non-UTF-8` tail of a run's completion
+    /// line, naming only the counts that are not zero.
+    pub fn summary_suffix(&self) -> String {
+        let mut s = String::new();
+        if self.pruned > 0 {
+            s.push_str(&format!(", pruned {} stale", self.pruned));
+        }
+        if self.vanished > 0 {
+            s.push_str(&format!(", {} vanished", self.vanished));
+        }
+        if self.errors > 0 {
+            s.push_str(&format!(", {} errors", self.errors));
+        }
+        if self.lossy_paths > 0 {
+            s.push_str(&format!(", {} non-UTF-8", self.lossy_paths));
+        }
+        s
     }
 }
 
@@ -1979,6 +2062,88 @@ mod tests {
         let (converted, lossy) = lossy_path(&bad);
         assert!(lossy, "invalid UTF-8 bytes must be flagged");
         assert!(converted.contains('\u{FFFD}'));
+    }
+
+    // ---- run sequencing shared by xdu and xdu-vast ----------------------------
+
+    #[test]
+    fn stale_partitions_are_those_no_key_names() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let out = dir.path();
+        for key in ["kept", "gone", "empty", ROOT_PARTITION] {
+            fs::create_dir(out.join(key)).unwrap();
+        }
+        for key in ["kept", "gone", ROOT_PARTITION] {
+            fs::write(out.join(key).join(chunk_final_name(0)), b"x").unwrap();
+        }
+        let existing: Vec<String> = ["kept", "gone", "empty", ROOT_PARTITION]
+            .map(String::from)
+            .to_vec();
+        let removed = remove_stale_partitions(out, &existing, &["kept".to_string()]).unwrap();
+        // A partition with no chunks is removed but not reported.
+        assert_eq!(removed, vec![("gone".to_string(), 1)]);
+        assert!(!out.join("gone").exists() && !out.join("empty").exists());
+        assert!(out.join("kept").join(chunk_final_name(0)).exists());
+        assert!(out.join(ROOT_PARTITION).join(chunk_final_name(0)).exists());
+    }
+
+    #[test]
+    fn summary_suffix_names_only_nonzero_counts() {
+        assert_eq!(CrawlStats::default().summary_suffix(), "");
+        let stats = CrawlStats {
+            pruned: 2,
+            errors: 3,
+            ..CrawlStats::default()
+        };
+        assert_eq!(stats.summary_suffix(), ", pruned 2 stale, 3 errors");
+        let all = CrawlStats {
+            files: 9,
+            bytes: 9,
+            pruned: 1,
+            vanished: 2,
+            errors: 3,
+            lossy_paths: 4,
+        };
+        assert_eq!(
+            all.summary_suffix(),
+            ", pruned 1 stale, 2 vanished, 3 errors, 4 non-UTF-8"
+        );
+    }
+
+    #[test]
+    fn run_marker_claims_summaries_only_when_given_a_root() {
+        let stats = CrawlStats::default();
+        let plain = run_marker(&stats, crate::INDEX_FORMAT_VERSION, None);
+        assert!(!crate::completion_marker_summaries(&plain));
+        let root = Path::new("/nfs/p/lab");
+        let claimed = run_marker(&stats, crate::NESTED_INDEX_FORMAT_VERSION, Some(root));
+        assert!(crate::completion_marker_summaries_from(&claimed, root));
+        assert_eq!(
+            crate::completion_marker_format(&claimed),
+            Some(crate::NESTED_INDEX_FORMAT_VERSION)
+        );
+    }
+
+    #[test]
+    fn join_drivers_returns_the_first_error_after_joining_all() {
+        let joined = AtomicUsize::new(0);
+        let result = std::thread::scope(|s| {
+            let handles = (0..3)
+                .map(|i| {
+                    let joined = &joined;
+                    s.spawn(move || {
+                        joined.fetch_add(1, Ordering::SeqCst);
+                        if i == 1 {
+                            anyhow::bail!("driver {i} failed")
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            join_drivers(handles)
+        });
+        assert_eq!(result.unwrap_err().to_string(), "driver 1 failed");
+        assert_eq!(joined.load(Ordering::SeqCst), 3);
     }
 
     // ---- completion marker --------------------------------------------------

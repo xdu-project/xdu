@@ -14,6 +14,7 @@ pub mod report;
 pub mod s3;
 pub mod select;
 pub mod summary;
+pub mod vast;
 pub mod view_query;
 
 pub use s3::{IndexLocator, S3Locator, S3Settings};
@@ -595,6 +596,17 @@ impl SizeMode {
             SizeMode::DiskUsage => disk_usage,
             SizeMode::ApparentSize => file_len,
             SizeMode::BlockRounded(block_size) => round_to_block(file_len, *block_size),
+        }
+    }
+
+    /// The mode's name in the run-start log record and the manifest's `size_mode`. It mirrors
+    /// the flag that selected it. The log-shape integration test locks the token, and a
+    /// `--partition` run compares it with the manifest's, so a rename warns on every index.
+    pub fn label(&self) -> String {
+        match self {
+            SizeMode::DiskUsage => "disk-usage".to_string(),
+            SizeMode::ApparentSize => "apparent-size".to_string(),
+            SizeMode::BlockRounded(block_size) => format!("block-rounded({block_size})"),
         }
     }
 }
@@ -1965,6 +1977,13 @@ mod tests {
             }
             assert!(!field.is_nullable());
         }
+    }
+
+    #[test]
+    fn size_mode_labels_name_the_flag() {
+        assert_eq!(SizeMode::DiskUsage.label(), "disk-usage");
+        assert_eq!(SizeMode::ApparentSize.label(), "apparent-size");
+        assert_eq!(SizeMode::BlockRounded(4096).label(), "block-rounded(4096)");
     }
 
     // SizeMode::calculate() tests

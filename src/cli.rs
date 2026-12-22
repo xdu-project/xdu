@@ -1056,6 +1056,79 @@ pub enum InspectFormat {
     Json,
 }
 
+/// Arguments for `xdu-vast` — the indexer that reads a VAST Catalog snapshot.
+#[derive(Parser, Debug)]
+#[command(
+    name = "xdu-vast",
+    version,
+    about = "Build an xdu index of a VAST directory from a VAST Catalog snapshot",
+    after_help = "\
+Experimental. The catalog is read by READER, a command running contrib/vast/xdu_vast_reader.py,
+with the S3 key pair from AWS_SHARED_CREDENTIALS_FILE, AWS_PROFILE or AWS_ACCESS_KEY_ID and
+AWS_SECRET_ACCESS_KEY. Sizes are apparent sizes: the catalog records no block count.
+
+Examples:
+  xdu-vast /nfs/roberts/project/lab -o /index/lab \\
+    --reader 'uv run --project contrib/vast python contrib/vast/xdu_vast_reader.py'
+  xdu-vast /nfs/roberts/project/lab -o /index/lab --snapshot bc_table_2026-12-21_20_37_43"
+)]
+pub struct XduVastArgs {
+    /// Directory to index, on a VAST NFS mount
+    #[arg(value_name = "DIR")]
+    pub dir: PathBuf,
+
+    /// Output directory for the Parquet index
+    #[arg(short, long, value_name = "DIR")]
+    pub outdir: PathBuf,
+
+    /// Number of partitions read and written at once
+    #[arg(short, long, default_value = "4", env = "XDU_JOBS")]
+    pub jobs: usize,
+
+    /// Number of records per output chunk
+    #[arg(short = 'B', long, default_value = "100000")]
+    pub buffsize: usize,
+
+    /// Catalog snapshot to read [default: the newest bc_table_* snapshot]
+    #[arg(long, value_name = "NAME")]
+    pub snapshot: Option<String>,
+
+    /// The reader command, run through sh with its arguments appended
+    #[arg(
+        long,
+        value_name = "READER",
+        env = "XDU_VAST_READER",
+        default_value = "xdu-vast-reader"
+    )]
+    pub reader: String,
+
+    /// VAST DB endpoint URL [default: AWS_S3_ENDPOINT_URL, else DIR's NFS server]
+    #[arg(long, value_name = "URL")]
+    pub endpoint: Option<String>,
+
+    /// Accept any TLS certificate from the endpoint
+    #[arg(long)]
+    pub no_ssl_verify: bool,
+
+    /// Also index snapshot directories, as xdu --include-snapshots does.
+    #[arg(long)]
+    pub include_snapshots: bool,
+
+    /// Also skip directories named NAME as snapshots, as xdu --snapshot-dir does.
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with = "include_snapshots",
+        value_parser = crate::layout::parse_snapshot_dir
+    )]
+    pub snapshot_dir: Vec<String>,
+
+    /// Write every catalog row of each path the catalog returned more than once to FILE, as
+    /// CSV, whether or not the run succeeds.
+    #[arg(long, value_name = "FILE")]
+    pub duplicates: Option<PathBuf>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

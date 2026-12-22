@@ -93,6 +93,13 @@ fn spill_dir() -> Result<String> {
         .map_err(|_| anyhow!("{name}={} is not valid UTF-8", base.to_string_lossy()))
 }
 
+/// The directory a run's temporary files go under: `XDU_TEMP_DIR`, else `$TMPDIR`, else
+/// `/tmp`, as for DuckDB's spills. `xdu-vast` keeps the catalog reader's files there, beside
+/// the spills of the sort that reads them.
+pub fn temp_base() -> PathBuf {
+    PathBuf::from(spill_base(setting_os(TEMP_DIR_ENV), setting_os("TMPDIR")).1)
+}
+
 /// `setting` for a path, which need not be UTF-8.
 fn setting_os(name: &str) -> Option<OsString> {
     env::var_os(name).filter(|v| !v.is_empty())
