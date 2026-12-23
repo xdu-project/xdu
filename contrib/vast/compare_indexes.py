@@ -12,7 +12,9 @@ beside it, so the comparison is bounded by disk rather than memory.
 
 Modes are compared by their permission bits. The catalog does not record setuid, setgid or
 sticky, so B lacks them wherever A has them; those differences are counted and shown, but do
-not make the indexes differ.
+not make the indexes differ. Nor does it record the ACL mask that lstat reports as the group
+bits of an entry with a POSIX ACL, so such an entry can differ in its group bits; those
+differences do make the indexes differ, since nothing here can tell them from a chmod.
 """
 
 import argparse

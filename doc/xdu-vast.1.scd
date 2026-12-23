@@ -31,8 +31,11 @@ from other users by hand.
 Modes carry the permission bits only. The catalog does not record the setuid,
 setgid and sticky bits, so a file or directory with any of them is indexed
 without it: a setgid project directory of mode 2770 reads as 770, in its rows,
-in the *dir_mode* of its summary, and to a *--mode* query. Every other column
-matches what *xdu --apparent-size* records for the same tree.
+in the *dir_mode* of its summary, and to a *--mode* query. Nor does it match
+*lstat*(2) for an entry with a POSIX ACL: *lstat* reports the ACL's mask as the
+group bits, and the catalog holds neither the mask nor the group entry, so a
+file *lstat* shows as 670 can read as 660. Every other column matches what
+*xdu --apparent-size* records for the same tree.
 
 The index describes the tree as it was at the snapshot, not as it is when the
 command runs. VAST makes a snapshot every 90 minutes on Roberts and keeps about
@@ -103,7 +106,10 @@ under _DIR_, about 100 bytes each, under *XDU_TEMP_DIR*, else *TMPDIR*, else
 	As for *xdu*(1). Each partition directory takes the access of the live
 	source directory when it is written, not the snapshot's, as it does for
 	*xdu*. The setting is saved with the index, and every later run applies
-	it.
+	it. Run as a user other than root, the umask narrows every mode
+	*xdu-vast* sets, chunks included: under umask 077 the chunks are 0600,
+	and the groups the directories grant can enter a partition but read
+	nothing in it. Run with umask 022.
 
 # EXAMPLES
 

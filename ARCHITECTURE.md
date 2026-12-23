@@ -219,6 +219,11 @@ written to after the snapshot.
 - No setuid, setgid or sticky bit. `nfs_mode_bits` holds the permission bits, so a 4755 file reads
   755 and a 2770 directory 770, in its row and in `dir_mode`; 223,015 directories of
   `/nfs/roberts/project/support` are setgid. `compare_indexes.py` lists these apart.
+- Group bits of an entry with a POSIX ACL. `lstat` reports the ACL's mask there, and the catalog
+  holds neither the mask nor the `group::` entry: a file with `group::--x` and `mask::rwx` stats
+  670 and reads 660. Against the nightly index of the whole project, 360,694 file modes and 37,097
+  directory modes differed beyond the special bits; this and the 7 minutes between the two
+  snapshots account for them, in a proportion not measured.
 - The index shows the tree at the snapshot: VAST takes one every 90 minutes and it reaches the
   catalog 5 to 10 minutes later.
 - Flat, local output only. Nested split points, `--partition` and `s3://` are refused.
@@ -226,7 +231,8 @@ written to after the snapshot.
   indexed 566,075 files in directories `xdu` could not open, so its output needs the protection a
   root-run index gets: `--mirror-permissions`, resolved by the same `crawl::mirror_access` as
   `xdu`'s and applied by the same `LocalSink`, which takes each partition's access from an `lstat`
-  of the live source directory, not from the snapshot.
+  of the live source directory, not from the snapshot. Run as a user, the umask narrows every
+  mode it sets: a run under umask 077 wrote 0600 chunks that the granted groups could not read.
 
 ## Reading the index
 

@@ -55,6 +55,26 @@ uv run --project $V --group dev python $V/compare_indexes.py A OUTDIR
 Only a tree unchanged since the snapshot compares clean. Modes that differ only in the setuid,
 setgid or sticky bits are listed as expected, since the catalog does not record them.
 
+## Installing for scheduled runs
+
+`uv run` resolves and syncs the environment when it starts, from the network and the user's
+cache; a job at 01:00 should not. Install the reader once beside the `xdu-vast` binary it is
+built with, into a directory of its own, as the user the scans run as:
+
+```sh
+D=/apps/xdu/vast-$(git rev-parse --short HEAD)
+mkdir -p "$D/bin"
+cp target/release/xdu-vast target/release/xdu-inspect "$D/bin/"
+cp contrib/vast/xdu_vast_reader.py contrib/vast/pyproject.toml contrib/vast/uv.lock "$D/"
+UV_PYTHON_INSTALL_DIR=$D/python UV_PROJECT_ENVIRONMENT=$D/venv \
+    uv sync --project "$D" --locked --no-dev --python 3.12
+```
+
+The Python interpreter goes under `$D/python`, since a uv-managed one in `/tmp` or a home cache
+can vanish. The version is named because uv otherwise takes the newest it can install, 3.15,
+for which the locked pyarrow has no wheel, and the sync then fails building it from source. The config then names `XDU_BIN=$D/bin` and
+`XDU_VAST_READER="$D/venv/bin/python $D/xdu_vast_reader.py"`; `contrib/scheduled-scans/` runs it.
+
 ## Tests
 
 ```sh

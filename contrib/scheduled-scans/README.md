@@ -8,7 +8,9 @@ fileset. They are operator tooling, not part of the release tarball.
   `.xdu-complete` is skipped, so a nightly job costs nothing on a day with no new snapshot. A live
   fileset is crawled in place into `INDEX_ROOT/<fileset>-<timestamp>`. On success the script
   repoints `INDEX_ROOT/<fileset>-latest` at the new index by a rename, so readers can keep a fixed
-  `-i` path and never see a half-written index.
+  `-i` path and never see a half-written index. A vast fileset is built by `xdu-vast` from the
+  newest VAST Catalog snapshot into `INDEX_ROOT/<fileset>-<catalog snapshot>`, and is skipped,
+  completed and pruned as a snapshot fileset is.
 - `make-scrontab.sh CONF` prints the scrontab for every fileset in `CONF`. Slurm reads only the
   scrontab, so the partition, account, core count, time limit and schedule live in the config and
   reach Slurm through this script; regenerate and reinstall after changing them.
@@ -59,6 +61,20 @@ a failed run removes nothing. Only directories named as this fileset writes them
 one fileset's prune cannot reach another whose name begins with its own. scrontab never starts an
 entry while its previous run is going, so no incomplete index is still being written; running a
 fileset by hand while its entry runs is not supported.
+
+## Catalog builds
+
+A vast fileset does not stat its files, so it needs no root: any user holding the catalog's
+credentials can run it, from that user's own scrontab, with a config holding vast filesets alone.
+The config exports `XDU_VAST_READER` and the `AWS_*` variables (see `example.conf`), and
+`contrib/vast/README.md` describes installing the reader. `make-scrontab.sh` gives each such job
+`VAST_CORES` CPUs (default 16) and `VAST_MEM`, and `xdu-scan.sh` runs half the CPUs as drivers.
+The list of paths the catalog returned more than once goes to
+`INDEX_ROOT/logs/<fileset>-<snapshot>.duplicates.csv`, mode 0600, and is not pruned.
+
+`xdu-scan.sh` sets umask 022. Root ignores the umask, but any other user's run narrows every
+index mode by it, and under 077 the chunks were 0600: the groups the mirrored directories grant
+could enter each partition and read nothing in it.
 
 ## Running as root
 

@@ -6,8 +6,10 @@
 #
 # A snapshot fileset is indexed from its newest snapshot whose name matches the
 # fileset's pattern, into $INDEX_ROOT/<fileset>-<snapshot>; a live one is indexed
-# in place, into $INDEX_ROOT/<fileset>-<timestamp>. A snapshot whose index already
-# carries a completion marker is not crawled again. On success <fileset>-latest
+# in place, into $INDEX_ROOT/<fileset>-<timestamp>. A vast one is built by
+# xdu-vast from the newest VAST Catalog snapshot, into
+# $INDEX_ROOT/<fileset>-<catalog snapshot>. A snapshot whose index already
+# carries a completion marker is not built again. On success <fileset>-latest
 # is repointed at the new index, so readers can use a fixed path, and the
 # fileset's indexes are pruned to the newest $KEEP complete ones (default 5;
 # 0 keeps every one). Pruning also removes the fileset's incomplete indexes,
@@ -15,6 +17,10 @@
 # while its previous run is going, so none of them is still being written.
 # Running a fileset by hand while its scrontab entry runs is not supported.
 set -euo pipefail
+# A run as a user other than root narrows every index mode by its umask, and under 077
+# the chunks are 0600: the groups the mirrored directories grant could read none of them.
+# Root ignores the umask, so this changes nothing for a root run.
+umask 022
 
 usage='usage: xdu-scan.sh CONF FILESET'
 conf=${1:?$usage}
@@ -35,16 +41,6 @@ KEEP=${KEEP:-5}
 ADMIN_GROUP=${ADMIN_GROUP:-none}
 [[ $KEEP =~ ^[0-9]+$ ]] || { echo "xdu-scan: KEEP must be a whole number, not '$KEEP'" >&2; exit 2; }
 
-# Resolved once, so repointing a current link mid-run cannot swap the binary.
-if [[ -x $XDU_BIN/xdu ]]; then
-    XDU=$(readlink -f "$XDU_BIN/xdu")
-elif [[ -x $XDU_BIN/bin/xdu ]]; then
-    XDU=$(readlink -f "$XDU_BIN/bin/xdu")
-else
-    echo "xdu-scan: no xdu in $XDU_BIN or $XDU_BIN/bin" >&2
-    exit 2
-fi
-
 kind=
 for entry in "${FILESETS[@]}"; do
     read -r name k p pat <<<"$entry"
@@ -53,6 +49,18 @@ for entry in "${FILESETS[@]}"; do
         break
     fi
 done
+
+# Resolved once, so repointing a current link mid-run cannot swap the binary.
+tool=xdu
+[[ $kind == vast ]] && tool=xdu-vast
+if [[ -x $XDU_BIN/$tool ]]; then
+    XDU=$(readlink -f "$XDU_BIN/$tool")
+elif [[ -x $XDU_BIN/bin/$tool ]]; then
+    XDU=$(readlink -f "$XDU_BIN/bin/$tool")
+elif [[ -n $kind ]]; then
+    echo "xdu-scan: no $tool in $XDU_BIN or $XDU_BIN/bin" >&2
+    exit 2
+fi
 
 case $kind in
 snap)
@@ -80,19 +88,49 @@ live)
     src=$path
     outdir=$INDEX_ROOT/$fileset-$(date +%Y%m%dT%H%M%S)
     ;;
+vast)
+    # The reader and the catalog's credentials come from the config, as
+    # XDU_VAST_READER and the AWS_* variables it exports. The snapshot is named
+    # here rather than by xdu-vast, so the index directory can carry its name.
+    : "${XDU_VAST_READER:?XDU_VAST_READER is not set in $conf}"
+    snap=$(sh -c "$XDU_VAST_READER snapshots \"\$1\"" sh "$path")
+    if [[ -z $snap ]]; then
+        echo "xdu-scan: the catalog names no snapshot of $path" >&2
+        exit 1
+    fi
+    # The prune below matches this fileset's directories by it.
+    pattern='bc_table_*'
+    src=$path
+    outdir=$INDEX_ROOT/$fileset-$snap
+    if [[ -e $outdir/.xdu-complete ]]; then
+        echo "xdu-scan: $outdir is already complete; nothing to do"
+        exit 0
+    fi
+    ;;
 '')
     echo "xdu-scan: no fileset '$fileset' in $conf" >&2
     exit 2
     ;;
 *)
-    echo "xdu-scan: fileset '$fileset' has kind '$kind'; expected snap or live" >&2
+    echo "xdu-scan: fileset '$fileset' has kind '$kind'; expected snap, live or vast" >&2
     exit 2
     ;;
 esac
 
 echo "xdu-scan: $src -> $outdir with $JOBS jobs ($XDU)"
-"$XDU" "$src" -o "$outdir" -j "$JOBS" --mirror-permissions="$MIRROR" \
-    --admin-group "$ADMIN_GROUP" --allow-errors --apparent-size
+if [[ $kind == vast ]]; then
+    # Half the CPUs as drivers: the reader's scan takes the rest, and on the whole of
+    # a 780M-entry fileset 16 drivers took the writing phase to 61 GiB of 64. The
+    # list of paths the catalog returned twice goes beside the logs, mode 0600, since
+    # it names files in every project.
+    mkdir -p "$INDEX_ROOT/logs"
+    "$XDU" "$src" -o "$outdir" -j "$(( JOBS > 1 ? JOBS / 2 : 1 ))" --snapshot "$snap" \
+        --mirror-permissions="$MIRROR" --admin-group "$ADMIN_GROUP" \
+        --duplicates "$INDEX_ROOT/logs/$fileset-$snap.duplicates.csv"
+else
+    "$XDU" "$src" -o "$outdir" -j "$JOBS" --mirror-permissions="$MIRROR" \
+        --admin-group "$ADMIN_GROUP" --allow-errors --apparent-size
+fi
 
 # ln -sfn onto an existing link is not atomic; a rename over it is.
 ln -sfn "$(basename "$outdir")" "$INDEX_ROOT/.$fileset-latest.tmp"
@@ -110,7 +148,7 @@ complete=() incomplete=()
 for dir in "$INDEX_ROOT/$fileset"-*; do
     [[ -d $dir && ! -L $dir ]] || continue
     suffix=${dir#"$INDEX_ROOT/$fileset"-}
-    if [[ $kind == snap ]]; then
+    if [[ $kind == snap || $kind == vast ]]; then
         # shellcheck disable=SC2053
         [[ $suffix == $pattern ]] || continue
     else

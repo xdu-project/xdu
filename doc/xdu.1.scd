@@ -173,7 +173,8 @@ root, whatever group the parent of _OUTDIR_ passes on, so no user or group is
 charged quota for the index; under *chown* the partition directories' groups
 are the exception. Its umask does not apply: the modes are the ones above.
 Run as another user, *xdu* keeps its own owner and group, and its umask
-narrows every mode it sets; under *chown* it can give a directory only a group
+narrows every mode it sets, so under umask 077 the chunks are 0600 and a group
+the directories grant reads nothing in them; under *chown* it can give a directory only a group
 it belongs to, and a directory whose source group it cannot give keeps its own
 group with no group access.
 
