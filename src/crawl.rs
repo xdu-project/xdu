@@ -25,8 +25,8 @@ use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 
 use crate::SizeMode;
-use crate::cli::MirrorMode;
-use crate::layout::{SplitPoint, key_depth, key_in_subtree};
+use crate::cli::{AdminGroups, MirrorMode};
+use crate::layout::{Manifest, SplitPoint, key_depth, key_in_subtree};
 use crate::summary::{DirRollup, SUMMARY_FILE, SUMMARY_PARTIAL, encode_summary};
 
 /// The index-layout names, which readers share — re-exported so crawl-side code reads
@@ -266,6 +266,65 @@ impl Access {
             (None, None)
         }
     }
+}
+
+/// The run's `--mirror-permissions` access, and the admin groups to record, from the command
+/// line and the index's manifest; `None` when the index is not mirrored.
+///
+/// Shared by `xdu` and `xdu-vast`. The mode and admin groups are sticky. A `--partition` run naming others than the index's is
+/// refused, since it would leave partitions under two schemes; a full run sets every directory
+/// again, so it may change them. With neither the command line nor the manifest naming any,
+/// no admin group is granted. Every group named or recorded must resolve.
+pub fn mirror_access(
+    asked_mode: Option<MirrorMode>,
+    asked_groups: Option<&AdminGroups>,
+    partial: bool,
+    recorded: Option<&Manifest>,
+) -> Result<Option<(Access, AdminGroups)>> {
+    let recorded_mode = recorded.and_then(|m| m.mirror);
+    if let (Some(asked), Some(indexed)) = (asked_mode, recorded_mode)
+        && asked != indexed
+        && partial
+    {
+        anyhow::bail!(
+            "The existing index mirrors permissions with --mirror-permissions={}; this run asks \
+             for {}. Repeat the index's setting, or run without --partition to change it",
+            indexed.as_str(),
+            asked.as_str()
+        );
+    }
+    let Some(mode) = asked_mode.or(recorded_mode) else {
+        if asked_groups.is_some() {
+            anyhow::bail!("--admin-group needs --mirror-permissions");
+        }
+        return Ok(None);
+    };
+    let recorded_groups = recorded.and_then(|m| m.admin_groups.clone());
+    if let (Some(asked), Some(indexed)) = (asked_groups, &recorded_groups)
+        && !asked.same_set(indexed)
+        && partial
+    {
+        anyhow::bail!(
+            "The existing index grants admin groups {}; this run asks for {}. Repeat the \
+             index's --admin-group, or run without --partition to change it",
+            indexed.to_arg(),
+            asked.to_arg()
+        );
+    }
+    // A --partition run naming the recorded groups in another order keeps the recorded order:
+    // under chown `__root__` takes the first group the crawler may give, so the order decides
+    // its group, and the same setting must not move it.
+    let groups = match (asked_groups, recorded_groups) {
+        (Some(asked), Some(indexed)) if partial && asked.same_set(&indexed) => indexed,
+        (Some(asked), _) => asked.clone(),
+        (None, indexed) => indexed.unwrap_or_default(),
+    };
+    let gids = groups
+        .0
+        .iter()
+        .map(|name| crate::resolve_group(name).map_err(|e| anyhow::anyhow!("--admin-group: {e}")))
+        .collect::<Result<Vec<u32>>>()?;
+    Ok(Some((Access::of_process(mode, gids), groups)))
 }
 
 /// The owner, group and mode of a source directory, as `--mirror-permissions` reads them.

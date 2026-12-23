@@ -138,7 +138,7 @@ It is two processes. The catalog's only client is the `vastdb` Python SDK, so a 
 ```
 xdu-vast (Rust)                           xdu_vast_reader.py (Python, vastdb)
 1. pre-flight: canonical root, outdir
-   outside it, manifest flat and unmirrored
+   outside it, manifest flat; mirroring
 2. ── snapshots ROOT ──────────────────▶  newest bc_table_* name
 3. ── scan --snapshot S --outdir T ────▶  one catalog query for all of ROOT; into T:
                                             root.parquet      ROOT's own row
@@ -221,11 +221,12 @@ written to after the snapshot.
   `/nfs/roberts/project/support` are setgid. `compare_indexes.py` lists these apart.
 - The index shows the tree at the snapshot: VAST takes one every 90 minutes and it reaches the
   catalog 5 to 10 minutes later.
-- Flat, local output only. Nested split points, `--partition`, `--mirror-permissions` and `s3://`
-  are refused.
+- Flat, local output only. Nested split points, `--partition` and `s3://` are refused.
 - The catalog lists every entry, whatever the runner can read. Run as a user on that fileset, it
   indexed 566,075 files in directories `xdu` could not open, so its output needs the protection a
-  root-run index gets.
+  root-run index gets: `--mirror-permissions`, resolved by the same `crawl::mirror_access` as
+  `xdu`'s and applied by the same `LocalSink`, which takes each partition's access from an `lstat`
+  of the live source directory, not from the snapshot.
 
 ## Reading the index
 

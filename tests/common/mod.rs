@@ -39,6 +39,7 @@ pub fn binary_path(name: &str) -> PathBuf {
         "xdu-report" => env!("CARGO_BIN_EXE_xdu-report").into(),
         "xdu-query" => env!("CARGO_BIN_EXE_xdu-query").into(),
         "xdu-inspect" => env!("CARGO_BIN_EXE_xdu-inspect").into(),
+        "xdu-vast" => env!("CARGO_BIN_EXE_xdu-vast").into(),
         other => panic!("unknown test binary: {other}"),
     }
 }

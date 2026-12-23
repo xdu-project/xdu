@@ -23,7 +23,9 @@ out of the repository and readable only by its owner. The endpoint defaults to t
 the crawl root; `--endpoint` or `AWS_S3_ENDPOINT_URL` overrides it.
 
 The catalog lists every entry, whatever the person running it may read. An index built from it
-names files in directories its owner cannot open, so protect it as a root-run index is protected.
+names files in directories its owner cannot open. Run it with `--mirror-permissions`, as the
+scheduled `xdu` scans run, so each partition is readable only by those who can read its source;
+without that, keep the index mode 700.
 
 ## Running
 

@@ -17,11 +17,11 @@ use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use jwalk::{Parallelism, WalkDirGeneric};
 use rayon::ThreadPoolBuilder;
 
-use xdu::cli::{AdminGroups, MirrorMode, XduArgs};
+use xdu::cli::{MirrorMode, XduArgs};
 use xdu::crawl::{
-    Access, CrawlStats, EntryError, IndexSink, LocalSink, PartitionBuffer, SplitSkip, TopEntry,
+    CrawlStats, EntryError, IndexSink, LocalSink, PartitionBuffer, SplitSkip, TopEntry,
     apply_file_access, build_split_work_queue, classify_io_error, file_measurements, join_drivers,
-    lossy_path, prepare_local_outdir, remove_stale_partitions, run_marker,
+    lossy_path, mirror_access, prepare_local_outdir, remove_stale_partitions, run_marker,
 };
 use xdu::layout::{
     MANIFEST_FILE, MANIFEST_VERSION, Manifest, SnapshotDirs, SplitPoint, SplitSpec, is_nested,
@@ -31,7 +31,7 @@ use xdu::s3::{IndexLocator, ProcessEnv, S3Settings, S3Sink};
 use xdu::{
     INDEX_FORMAT_VERSION, LogLevel, NESTED_INDEX_FORMAT_VERSION, ROOT_PARTITION, SizeMode,
     format_bytes, format_count, format_log_record, format_partition_progress, format_speed,
-    get_schema, parse_size, resolve_group,
+    get_schema, parse_size,
 };
 
 /// Crawl a directory tree using concurrent per-partition walks with a shared thread pool.
@@ -678,64 +678,6 @@ fn split_spec(args: &XduArgs, existing: Option<&Manifest>) -> Result<SplitSpec> 
     })
 }
 
-/// The run's `--mirror-permissions` access, and the admin groups to record, from the command
-/// line and the index's manifest; `None` when the index is not mirrored.
-///
-/// The mode and admin groups are sticky. A `--partition` run naming others than the index's is
-/// refused, since it would leave partitions under two schemes; a full run sets every directory
-/// again, so it may change them. With neither the command line nor the manifest naming any,
-/// no admin group is granted. Every group named or recorded must resolve.
-fn mirror_access(
-    args: &XduArgs,
-    recorded: Option<&Manifest>,
-) -> Result<Option<(Access, AdminGroups)>> {
-    let partial = args.partition.is_some();
-    let recorded_mode = recorded.and_then(|m| m.mirror);
-    if let (Some(asked), Some(indexed)) = (args.mirror_permissions, recorded_mode)
-        && asked != indexed
-        && partial
-    {
-        anyhow::bail!(
-            "The existing index mirrors permissions with --mirror-permissions={}; this run asks \
-             for {}. Repeat the index's setting, or run without --partition to change it",
-            indexed.as_str(),
-            asked.as_str()
-        );
-    }
-    let Some(mode) = args.mirror_permissions.or(recorded_mode) else {
-        if args.admin_group.is_some() {
-            anyhow::bail!("--admin-group needs --mirror-permissions");
-        }
-        return Ok(None);
-    };
-    let recorded_groups = recorded.and_then(|m| m.admin_groups.clone());
-    if let (Some(asked), Some(indexed)) = (&args.admin_group, &recorded_groups)
-        && !asked.same_set(indexed)
-        && partial
-    {
-        anyhow::bail!(
-            "The existing index grants admin groups {}; this run asks for {}. Repeat the \
-             index's --admin-group, or run without --partition to change it",
-            indexed.to_arg(),
-            asked.to_arg()
-        );
-    }
-    // A --partition run naming the recorded groups in another order keeps the recorded order:
-    // under chown `__root__` takes the first group the crawler may give, so the order decides
-    // its group, and the same setting must not move it.
-    let groups = match (&args.admin_group, recorded_groups) {
-        (Some(asked), Some(indexed)) if partial && asked.same_set(&indexed) => indexed,
-        (Some(asked), _) => asked.clone(),
-        (None, indexed) => indexed.unwrap_or_default(),
-    };
-    let gids = groups
-        .0
-        .iter()
-        .map(|name| resolve_group(name).map_err(|e| anyhow::anyhow!("--admin-group: {e}")))
-        .collect::<Result<Vec<u32>>>()?;
-    Ok(Some((Access::of_process(mode, gids), groups)))
-}
-
 fn main() -> Result<()> {
     let is_tty = stderr().is_terminal();
     match run(is_tty) {
@@ -798,7 +740,12 @@ fn run(is_tty: bool) -> Result<()> {
         IndexLocator::Local(outdir) => {
             let outdir = prepare_local_outdir(&outdir)?;
             let recorded = Manifest::load(&outdir)?;
-            let mirror = mirror_access(&args, recorded.as_ref())?;
+            let mirror = mirror_access(
+                args.mirror_permissions,
+                args.admin_group.as_ref(),
+                args.partition.is_some(),
+                recorded.as_ref(),
+            )?;
             let mut sink = LocalSink::new(outdir.clone());
             if let Some((ref access, _)) = mirror {
                 sink = sink.mirroring(top_dir.clone(), access.clone());

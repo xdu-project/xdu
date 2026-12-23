@@ -4,7 +4,10 @@
 //! `PartitionBuffer`, then write the manifest and the marker on success only. What differs is
 //! where a partition's entries come from: the reader command fetches them from one catalog
 //! snapshot into a Parquet file, and `xdu::vast` feeds that file to the buffer in walk order.
-//! Experimental: a flat, local index with apparent sizes.
+//! Experimental: a flat, local index with apparent sizes. Under `--mirror-permissions` each
+//! partition directory takes the access of the live source directory, as `xdu`'s do: the
+//! catalog names every file whatever the directory permissions, so an unmirrored index has to
+//! be kept from other users by hand.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -19,10 +22,12 @@ use clap::Parser;
 
 use xdu::cli::XduVastArgs;
 use xdu::crawl::{
-    CrawlStats, IndexSink, LocalSink, PartitionBuffer, build_split_work_queue, join_drivers,
-    prepare_local_outdir, remove_stale_partitions, run_marker,
+    CrawlStats, IndexSink, LocalSink, PartitionBuffer, apply_file_access, build_split_work_queue,
+    join_drivers, mirror_access, prepare_local_outdir, remove_stale_partitions, run_marker,
 };
-use xdu::layout::{MANIFEST_VERSION, Manifest, SnapshotDirs, SplitSpec, list_partitions};
+use xdu::layout::{
+    MANIFEST_FILE, MANIFEST_VERSION, Manifest, SnapshotDirs, SplitSpec, list_partitions,
+};
 use xdu::vast::{
     Duplicate, Partition, TOP_LEVEL_FILE, check_snapshot_name, flat_split_points, ingest_partition,
     marker_source_lines, partition_files, read_top_level, write_duplicates,
@@ -132,22 +137,26 @@ fn run() -> Result<()> {
         );
     }
 
-    // An index this run would only partly rewrite is refused rather than converted: a run over
-    // a nested or mirrored index would leave partitions under two layouts or two access schemes.
-    if let Some(m) = Manifest::load(&outdir)? {
-        if !m.split.normalized().same_layout(&SplitSpec::default()) {
-            bail!(
-                "the index in {} has nested partitions; xdu-vast writes a flat index only",
-                outdir.display()
-            );
-        }
-        if m.mirror.is_some() {
-            bail!(
-                "the index in {} mirrors permissions, which xdu-vast does not yet do",
-                outdir.display()
-            );
-        }
+    // A nested index is refused rather than converted: a run over it would leave partitions
+    // under two layouts.
+    let recorded = Manifest::load(&outdir)?;
+    if let Some(ref m) = recorded
+        && !m.split.normalized().same_layout(&SplitSpec::default())
+    {
+        bail!(
+            "the index in {} has nested partitions; xdu-vast writes a flat index only",
+            outdir.display()
+        );
     }
+    // Resolved before DuckDB starts its threads, since reading the umask means setting it. An
+    // index that mirrors stays mirrored without the flag: a run that dropped it would publish
+    // partitions any user could read. Every run is a full run, so it may change the mode.
+    let mirror = mirror_access(
+        args.mirror_permissions,
+        args.admin_group.as_ref(),
+        false,
+        recorded.as_ref(),
+    )?;
     let existing_partitions = list_partitions(&outdir)?;
     let snapshots = SnapshotDirs::new(args.include_snapshots, &args.snapshot_dir);
 
@@ -183,7 +192,11 @@ fn run() -> Result<()> {
     let points = flat_split_points(&entries);
     let keys: Vec<String> = points.iter().map(|p| p.key.clone()).collect();
 
-    let sink: Arc<dyn IndexSink> = Arc::new(LocalSink::new(outdir.clone()));
+    let mut local = LocalSink::new(outdir.clone());
+    if let Some((ref access, _)) = mirror {
+        local = local.mirroring(top_dir.clone(), access.clone());
+    }
+    let sink: Arc<dyn IndexSink> = Arc::new(local);
     sink.check_top_level(&entries, &top_dir)?;
     let queue = build_split_work_queue(entries, &top_dir, &points, None, false)?;
     sink.preflight()?;
@@ -309,6 +322,9 @@ fn run() -> Result<()> {
     }
     driven?;
     let stats = totals.into_inner().unwrap();
+    for note in sink.access_notes() {
+        log(LogLevel::Warn, &format!("warning: {note}"));
+    }
 
     // A full run owns the whole index: a partition whose directory is gone would otherwise
     // be read beside the rest.
@@ -325,11 +341,14 @@ fn run() -> Result<()> {
         split: SplitSpec::default(),
         size_mode: SizeMode::ApparentSize.label(),
         snapshot_dirs: Some(snapshots.clone()),
-        mirror: None,
-        admin_groups: None,
+        mirror: mirror.as_ref().map(|(access, _)| access.mode),
+        admin_groups: mirror.as_ref().map(|(_, groups)| groups.clone()),
     }
     .save(&outdir)
     .with_context(|| format!("Failed to write manifest in {}", outdir.display()))?;
+    if let Some((ref access, _)) = mirror {
+        apply_file_access(&outdir.join(MANIFEST_FILE), access)?;
+    }
 
     let summary_root = sink.writes_summaries().then_some(top_dir.as_path());
     let mut marker = run_marker(&stats, INDEX_FORMAT_VERSION, summary_root);

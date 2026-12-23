@@ -9,6 +9,7 @@ xdu-vast - build an xdu index of a VAST directory from a VAST Catalog snapshot
 *xdu-vast* _DIR_ *-o* _OUTDIR_ \[*-j* _N_] \[*-B* _N_] \[*--snapshot* _NAME_]
 \[*--reader* _READER_] \[*--endpoint* _URL_] \[*--no-ssl-verify*]
 \[*--include-snapshots* | *--snapshot-dir* _NAME_] \[*--duplicates* _FILE_]
+\[*--mirror-permissions*\[=_HOW_]] \[*--admin-group* _GROUP_,...]
 
 # DESCRIPTION
 
@@ -19,8 +20,13 @@ read an index from *xdu*.
 
 This tool is experimental. It writes a flat, local index with apparent sizes,
 since the catalog records no block count; it is equivalent to
-*xdu --apparent-size*. It refuses an existing index with nested partitions or
-mirrored permissions.
+*xdu --apparent-size*. It refuses an existing index with nested partitions.
+
+The catalog lists every entry, whatever the user running *xdu-vast* may read,
+so the index can name files in directories that user cannot open. Use
+*--mirror-permissions* to give each partition the access of its source
+directory, as a root-run *xdu* index is shared; without it, keep the index
+from other users by hand.
 
 Modes carry the permission bits only. The catalog does not record the setuid,
 setgid and sticky bits, so a file or directory with any of them is indexed
@@ -89,8 +95,15 @@ under _DIR_, about 100 bytes each, under *XDU_TEMP_DIR*, else *TMPDIR*, else
 	in octal, atime_ns, mtime_ns, ctime_ns, handle_id and clone_id. The status
 	is kept for the row indexed, stale for a row left out, and tie for the
 	rows of two files tied on the newest ctime, which fail the run. The file is
-	written whether or not the run succeeds, and replaces any file of that
+	written whether or not the run succeeds, mode 0600 whatever the umask,
+	since it names files in every project, and replaces any file of that
 	name.
+
+*--mirror-permissions*\[=_HOW_], *--admin-group* _GROUP_,...
+	As for *xdu*(1). Each partition directory takes the access of the live
+	source directory when it is written, not the snapshot's, as it does for
+	*xdu*. The setting is saved with the index, and every later run applies
+	it.
 
 # EXAMPLES
 

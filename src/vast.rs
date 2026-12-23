@@ -212,6 +212,10 @@ fn csv_field(value: &str) -> std::borrow::Cow<'_, str> {
 /// The `--duplicates` file: a header and one line for each row, sorted by path with each
 /// path's rows in the order they were read (kept first), mode in octal, an empty field for a
 /// NULL. Written through a temporary name and renamed, so a reader never sees half of it.
+///
+/// The file is mode 0600 whatever the umask: it names files in every project the catalog
+/// covers, and a scheduled run under umask 022 published it world-readable beside the index.
+/// The mode is set on the open file, since a temporary left by an earlier run keeps its own.
 pub fn write_duplicates(path: &Path, rows: &mut [Duplicate]) -> Result<()> {
     rows.sort_by(|a, b| a.path.cmp(&b.path));
     let mut out = String::with_capacity(64 * (rows.len() + 1));
@@ -241,8 +245,19 @@ pub fn write_duplicates(path: &Path, rows: &mut [Duplicate]) -> Result<()> {
         ));
     }
     let partial = path.with_extension("partial");
-    std::fs::write(&partial, out)
-        .with_context(|| format!("Failed to write {}", partial.display()))?;
+    let written = (|| {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&partial)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(out.as_bytes())
+    })();
+    written.with_context(|| format!("Failed to write {}", partial.display()))?;
     std::fs::rename(&partial, path).with_context(|| {
         format!(
             "Failed to rename {} to {}",

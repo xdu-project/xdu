@@ -1127,6 +1127,23 @@ pub struct XduVastArgs {
     /// CSV, whether or not the run succeeds.
     #[arg(long, value_name = "FILE")]
     pub duplicates: Option<PathBuf>,
+
+    /// Give each partition directory of the index the read and search access its source
+    /// directory grants, as xdu --mirror-permissions does: acl (the default) or chown.
+    /// Recorded in the index, so every later run applies it too.
+    #[arg(
+        long,
+        value_name = "HOW",
+        num_args = 0..=1,
+        default_missing_value = "acl",
+        require_equals = true
+    )]
+    pub mirror_permissions: Option<MirrorMode>,
+
+    /// With --mirror-permissions, the groups given read and search access to every index
+    /// directory, as xdu --admin-group does. Default: the index's recorded groups, else none.
+    #[arg(long, value_name = "GROUP,...", value_parser = parse_admin_groups)]
+    pub admin_group: Option<AdminGroups>,
 }
 
 #[cfg(test)]
