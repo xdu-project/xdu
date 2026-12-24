@@ -33,7 +33,6 @@ source "$conf"
 
 : "${XDU_BIN:?XDU_BIN is not set in $conf}"
 : "${INDEX_ROOT:?INDEX_ROOT is not set in $conf}"
-JOBS=${SLURM_CPUS_PER_TASK:-${CORES:?CORES is not set in $conf}}
 MIRROR=${MIRROR:-acl}
 KEEP=${KEEP:-5}
 # Passed even when empty, as none, so the run grants what the config says whatever the binary's
@@ -49,6 +48,14 @@ for entry in "${FILESETS[@]}"; do
         break
     fi
 done
+
+# A scrontab job is not given SLURM_CPUS_PER_TASK even under --cpus-per-task, so the config's
+# count, the one make-scrontab.sh requested, is the fallback; a vast fileset has its own.
+if [[ $kind == vast ]]; then
+    JOBS=${SLURM_CPUS_PER_TASK:-${VAST_CORES:-16}}
+else
+    JOBS=${SLURM_CPUS_PER_TASK:-${CORES:?CORES is not set in $conf}}
+fi
 
 # Resolved once, so repointing a current link mid-run cannot swap the binary.
 tool=xdu
