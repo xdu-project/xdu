@@ -30,7 +30,8 @@ statement, `src/diff.rs`, and `src/select.rs`. `find_tests`, `rm_tests` and `vie
 for the three tools (and the S3 wire tier for `xdu-find` and `xdu-view` over `s3://`),
 `cp_tests`/`mv_tests` for the engine.
 
-Twelve binaries (`Cargo.toml [[bin]]`), eleven user-facing plus one build helper:
+Thirteen binaries (`Cargo.toml [[bin]]`): eleven user-facing, one experimental, and one build
+helper:
 
 | Binary | Role |
 |--------|------|
@@ -45,6 +46,7 @@ Twelve binaries (`Cargo.toml [[bin]]`), eleven user-facing plus one build helper
 | **`xdu-report`** | Usage summaries over an index: by extension, by user/group, by age bucket, and the highest cold directories. |
 | **`xdu-query`** | Ad-hoc queries: a filter on every column, grouping, and aggregates (`count sum min max mean median p stddev distinct share`), from a fixed expression grammar. |
 | **`xdu-inspect`** | Describes an index from its marker, manifest and Parquet footers: root, status, counts, crawl settings, partition freshness, size on disk; `--scan` reads the rows. |
+| **`xdu-vast`** | Experimental, not in the release tarball: builds the same index from a VAST Catalog snapshot instead of a walk, with apparent sizes, through a Python reader in `contrib/vast/`. |
 | **`gen-completions`** | Dev helper — emits bash+zsh completions from the `src/cli.rs` clap structs. |
 
 The index schema is deliberately minimal: `path` (UTF-8), `size` (INT64 bytes), `uid`,
@@ -372,6 +374,9 @@ src/
                  # records which, for tests
   diff.rs        # index comparison SQL shared by xdu-diff and xdu-view --compare: DiffSide,
                  # DiffUnit, diff_units, discover_index_root
+  vast.rs        # xdu-vast's consumer: the reader's per-partition Parquet, sorted by path, fed to
+                 # PartitionBuffer::add/add_dir as a walk would; the newest-ctime rule for
+                 # the catalog's stale rows
   bin/xdu.rs     # indexer: shared-rayon-pool concurrent walk, driver threads, thread::scope error
                  # propagation, progress — the scaffold around lib::crawl
   bin/xdu-find.rs   # DuckDB query CLI
@@ -384,6 +389,8 @@ src/
   bin/xdu-report.rs # usage reports: thin, calls report.rs
   bin/xdu-query.rs  # ad-hoc queries: thin, calls query.rs
   bin/xdu-inspect.rs # index description: thin, calls inspect.rs; exit status is the verdict
+  bin/xdu-vast.rs   # catalog indexer (experimental): the reader subprocess, driver threads, and
+                 # the run sequencing it shares with bin/xdu.rs through crawl.rs
   bin/gen-completions.rs   # emits share/ completions from cli.rs
 tests/           # crawl_tests.rs, rm_tests.rs, cp_tests.rs, mv_tests.rs, offline_tests.rs
                  # (integration); common/ = shared helpers
@@ -409,6 +416,8 @@ packaging/rpm/   # xdu.spec: ad-hoc / COPR-style EL build from the source tag; n
 contrib/scheduled-scans/   # operator scripts, not shipped: xdu-scan.sh (one fileset from its newest
                  # snapshot, live, or by xdu-vast from the newest catalog snapshot, per a site
                  # .conf) and make-scrontab.sh; site configs stay out of the repo
+contrib/vast/    # xdu-vast's catalog reader (a uv project on the vastdb SDK, with its tests), and
+                 # compare_indexes.py, which holds an xdu-vast index to an xdu one
 .agents/         # the spec-driven "software factory" (see below)
 spec/{slug}/     # committed, dated per-feature design records the factory produces (retained on merge)
 issues/{slug}.md # deferred code work, pre-shaped (status: unshaped); /xdu-feature promotes one to a GOAL
